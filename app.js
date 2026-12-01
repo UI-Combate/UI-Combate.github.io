@@ -1,0 +1,3691 @@
+(() => {
+  "use strict";
+
+  const config = window.CRIS_CONFIG;
+  if (!config || !Array.isArray(config.PAGINAS) || !Array.isArray(config.USUARIOS_PERMITIDOS)) {
+    throw new Error("Configuração C.R.I.S. inválida. Verifique config.js.");
+  }
+
+  const $ = (selector, root = document) => root.querySelector(selector);
+  const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
+  const pages = config.PAGINAS;
+  config.SESSOES = Array.isArray(config.SESSOES) ? config.SESSOES.map(item =>
+    typeof item === "string" ? { id: `sessao-${item}`, nome: item, oculto: false } : item
+  ).filter(item => item && typeof item.nome === "string") : [];
+  const storageKeys = { status: "cris-agent-status-v1", sound: "cris-sound-enabled", protocol: "cris-home-protocol-v1" };
+  const revealStorageKey = "cris-revealed-content-v1";
+  const raidStorageKey = "cris-raid-plan-v1";
+  const npcHistoryStorageKey = "cris-npc-response-history-v1";
+  const sessionManager = new window.CRISTactics.SessaoManager({
+    initialParticipants: config.PARTICIPANTES_SESSAO || []
+  });
+  const session = { user: null, master: false, pageId: null, previousPageId: null, imageSide: "frente", dev: false, builder: false, mapPlacingLight: false, unlocked: new Set(), sequence: [], patternVisited: new Set() };
+  const audio = { enabled: localStorage.getItem(storageKeys.sound) !== "false", context: null };
+  const revealedContent = loadRevealedContent();
+  let raidPlan = loadRaidPlan();
+  let npcResponseHistory = loadNpcResponseHistory();
+  let currentNpcProposal = null;
+  let pendingDamage = null;
+  let pendingClueEdit = null;
+  const dedicatedSources = new Map();
+  const clueRegistry = new Map();
+  let pendingHotspot = null;
+  let pendingImagePage = null;
+  let pendingCreatureBalance = null;
+  let pendingCrisProfile = null;
+  let pendingAudioEdit = null;
+  let physicsFrame = null;
+  let mapRuntime = null;
+  let sequenceTimeout = null;
+  let sequenceCountdown = null;
+  let agents;
+
+  // Adaptador local: pode ser substituído por uma implementação Firebase/Supabase.
+  const statusService = {
+    load() {
+      try {
+        const saved = JSON.parse(localStorage.getItem(storageKeys.status) || "{}");
+        const configuredIds = new Set(config.AGENTES.map(agent => agent.id));
+        const configured = config.AGENTES.map(agent => ({ ...agent, ...(saved[agent.id] || {}), inventario: (saved[agent.id] || {}).inventario || agent.inventario || [] }));
+        const additional = Object.values(saved).filter(agent =>
+          agent && typeof agent.id === "string" && agent.id && typeof agent.nome === "string" &&
+          !configuredIds.has(agent.id)
+        );
+        return [...configured, ...additional];
+      } catch (error) {
+        console.error("Não foi possível ler o estado local dos agentes.", error);
+        return config.AGENTES.map(agent => ({ ...agent }));
+      }
+    },
+    save(nextAgents) {
+      const state = Object.fromEntries(nextAgents.map(agent => [agent.id, agent]));
+      localStorage.setItem(storageKeys.status, JSON.stringify(state));
+      agents = nextAgents;
+      renderAgents();
+      const currentParticipants = sessionManager.getParticipantes();
+      const syncedParticipants = currentParticipants.map(participant => {
+        const agent = nextAgents.find(item => item.id === participant.id);
+        return agent ? { ...participant, pvAtual: agent.pv, pvMax: agent.pvMax, peAtual: agent.pe, peMax: agent.peMax, sanAtual: agent.san, sanMax: agent.sanMax } : participant;
+      });
+      if (JSON.stringify(currentParticipants) !== JSON.stringify(syncedParticipants)) sessionManager.definirParticipantes(syncedParticipants);
+    }
+  };
+
+  agents = loadAgents();
+  const configuredParticipants = new Map((config.PARTICIPANTES_SESSAO || []).map(participant => [participant.id, participant]));
+  sessionManager.definirParticipantes(sessionManager.getParticipantes().map(participant => {
+    const defaults = configuredParticipants.get(participant.id) || {};
+    const agent = agents.find(item => item.id === participant.id);
+    const hasSheetContent = Boolean(participant.descricao) || Object.keys(participant.atributos || {}).length > 0 ||
+      ["pericias", "ataques", "habilidades"].some(field => (participant[field] || []).length > 0);
+    const fichaPersonalizada = participant.fichaPersonalizada || hasSheetContent;
+    return {
+      ...defaults,
+      ...participant,
+      motivacao: participant.motivacao || defaults.motivacao || "",
+      temperamento: participant.temperamento || defaults.temperamento || "",
+      fichaPersonalizada,
+      descricao: fichaPersonalizada ? participant.descricao : defaults.descricao || participant.descricao,
+      atributos: fichaPersonalizada ? participant.atributos : defaults.atributos || participant.atributos,
+      pericias: fichaPersonalizada ? participant.pericias : defaults.pericias || participant.pericias,
+      ataques: fichaPersonalizada ? participant.ataques : defaults.ataques || participant.ataques,
+      habilidades: fichaPersonalizada ? participant.habilidades : defaults.habilidades || participant.habilidades,
+      mochila: [...new Set([...(defaults.mochila || []), ...(participant.mochila || [])])],
+      ...(agent ? { pvAtual: agent.pv, pvMax: agent.pvMax, peAtual: agent.pe, peMax: agent.peMax, sanAtual: agent.san, sanMax: agent.sanMax } : {})
+    };
+  }));
+  function loadAgents() { return statusService.load(); }
+  function loadSavedProtocol() {
+    try {
+      const saved = JSON.parse(localStorage.getItem(storageKeys.protocol) || "null");
+      if (saved && typeof saved.titulo === "string" && typeof saved.texto === "string") config.PROTOCOLO_ATIVO = saved;
+    } catch (error) {
+      console.error("Não foi possível carregar o protocolo da página inicial.", error);
+    }
+    config.PROTOCOLO_ATIVO ||= { titulo: "PROTOCOLO ATIVO", texto: "" };
+  }
+  loadSavedProtocol();
+  function loadRevealedContent() {
+    try {
+      const saved = JSON.parse(localStorage.getItem(revealStorageKey) || "[]");
+      return new Set(Array.isArray(saved) ? saved.filter(value => typeof value === "string") : []);
+    } catch (error) {
+      console.error("Não foi possível carregar as informações reveladas.", error);
+      return new Set();
+    }
+  }
+  function loadRaidPlan() {
+    try {
+      const saved = JSON.parse(localStorage.getItem(raidStorageKey) || "null");
+      if (!saved) return { local: "", dificuldade: "moderada", npcs: [] };
+      if (typeof saved !== "object" || !Array.isArray(saved.npcs)) throw new TypeError("Plano de raid inválido.");
+      return {
+        local: typeof saved.local === "string" ? saved.local : "",
+        dificuldade: window.CRISTactics.RAID_LEVELS[saved.dificuldade] ? saved.dificuldade : "moderada",
+        npcs: saved.npcs.map(npc => {
+          if (!npc || typeof npc.id !== "string" || typeof npc.nome !== "string" || !Number.isInteger(Number(npc.nex)) || Number(npc.nex) < 0 || Number(npc.nex) > 100) {
+            throw new TypeError("Integrante inválido no plano de raid.");
+          }
+          return { id: npc.id, nome: npc.nome, nex: Number(npc.nex), enviado: npc.enviado !== false };
+        })
+      };
+    } catch (error) {
+      console.error("Não foi possível carregar o plano de raid salvo.", error);
+      return { local: "", dificuldade: "moderada", npcs: [] };
+    }
+  }
+  function loadNpcResponseHistory() {
+    try {
+      const saved = JSON.parse(localStorage.getItem(npcHistoryStorageKey) || "[]");
+      if (!Array.isArray(saved)) throw new TypeError("Histórico de NPC inválido.");
+      return saved.filter(item => item && typeof item.npc === "string" && typeof item.situacao === "string" &&
+        typeof item.resultado === "string" && typeof item.horario === "string").slice(0, 8);
+    } catch (error) {
+      console.error("Não foi possível carregar o histórico de respostas dos NPCs.", error);
+      return [];
+    }
+  }
+  function saveRaidPlan() {
+    localStorage.setItem(raidStorageKey, JSON.stringify(raidPlan));
+  }
+  function saveNpcResponseHistory() {
+    localStorage.setItem(npcHistoryStorageKey, JSON.stringify(npcResponseHistory));
+  }
+  function secretKey(pageId, itemId) { return `${pageId}::${itemId}`; }
+  function isSecretRevealed(pageId, itemId) { return revealedContent.has(secretKey(pageId, itemId)); }
+  function canManageSecrets() { return session.master && session.dev; }
+  function sessionBadge(label) { return label ? `<span class="session-tag">SESSÃO // ${escapeHtml(label)}</span>` : ""; }
+  function slugify(value) {
+    return String(value || "").toLocaleLowerCase("pt-BR").normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+  }
+  function ensureSessionRecord(name) {
+    const normalized = String(name || "").trim();
+    if (!normalized) return null;
+    let record = config.SESSOES.find(item => item.nome === normalized);
+    if (!record) {
+      record = { id: `sessao-${slugify(normalized) || Date.now()}`, nome: normalized, oculto: false };
+      config.SESSOES.push(record);
+    }
+    return record;
+  }
+  function syncSessionRecordsFromPages() {
+    pages.forEach(page => {
+      ensureSessionRecord(page.sessao);
+      ["informacoes", "blocos", "hotspots", "pontosInterativos", "tokens", "iluminacoes", "elementos", "zonas"].forEach(key => {
+        (page[key] || []).forEach(item => ensureSessionRecord(item.sessao));
+      });
+    });
+  }
+  function isSessionHidden(name) {
+    return Boolean(config.SESSOES.find(item => item.nome === String(name || "").trim())?.oculto);
+  }
+  function isAllowedForPlayer(permitidos) {
+    return session.master || !Array.isArray(permitidos) || permitidos.length === 0 || permitidos.includes(session.user);
+  }
+  function isAllowedContent(permitidos, sessao) {
+    return isAllowedForPlayer(permitidos) && (session.master || !isSessionHidden(sessao));
+  }
+  function toggleSecret(pageId, itemId) {
+    const key = secretKey(pageId, itemId);
+    if (revealedContent.has(key)) revealedContent.delete(key);
+    else revealedContent.add(key);
+    localStorage.setItem(revealStorageKey, JSON.stringify([...revealedContent]));
+    syncDedicatedPages(pageId, itemId);
+    renderNavigation();
+    const currentPage = pages.find(page => page.id === session.pageId);
+    if (session.pageId === pageId) openPage(pageId);
+    else if (currentPage?.origemDedicada?.paginaId === pageId && currentPage?.origemDedicada?.itemId === itemId) openPage(currentPage.id);
+    else renderAgents();
+  }
+  function syncDedicatedPages(pageId, itemId) {
+    pages.filter(page => page.origemDedicada?.paginaId === pageId && page.origemDedicada?.itemId === itemId)
+      .forEach(page => {
+        const origin = page.origemDedicada;
+        const allowed = origin.permitidos?.length ? ["Mestre", ...origin.permitidos.filter(user => user !== "Mestre")] : null;
+        page.sessao = origin.sessao || "";
+        page.bloqueio = origin.oculto && !isSecretRevealed(pageId, itemId)
+          ? { tipo: "restrito_usuarios", permitidos: ["Mestre"] }
+          : allowed ? { tipo: "restrito_usuarios", permitidos: allowed } : null;
+      });
+  }
+  function renderDedicatedControl(pageId, itemId, title, content, options = {}) {
+    const key = secretKey(pageId, itemId);
+    dedicatedSources.set(key, { pageId, itemId, title, content, oculto: Boolean(options.oculto), permitidos: options.permitidos || [], sessao: options.sessao || "" });
+    return canManageSecrets()
+      ? `<div class="dedicated-control-row"><span>${escapeHtml(title || "INFORMAÇÃO")}${sessionBadge(options.sessao)}</span><button type="button" class="secret-toggle dedicated-page-button" data-dedicated-source="${escapeHtml(key)}">[ USAR PÁGINA DEDICADA ]</button></div>`
+      : "";
+  }
+  function renderSecretContent(pageId, itemId, title, content, options = {}) {
+    const revealed = isSecretRevealed(pageId, itemId);
+    const revealControl = canManageSecrets()
+      ? `<button type="button" class="secret-toggle" data-secret-page="${escapeHtml(pageId)}" data-secret-id="${escapeHtml(itemId)}">${revealed ? "[ OCULTAR ]" : "[ REVELAR PARA A MESA ]"}</button>`
+      : "";
+    if (!isAllowedContent(options.permitidos, options.sessao)) return "";
+    const dedicatedControl = options.dedicated ? renderDedicatedControl(pageId, itemId, title, content, options) : "";
+    if (!revealed && !canManageSecrets()) return "";
+    if (!revealed) return `<section class="redacted-content"><div><b>INFORMAÇÃO OCULTA</b><span>${escapeHtml(title || "ARQUIVO LACRADO")}</span></div><div class="secret-actions">${revealControl}${dedicatedControl}</div></section>`;
+    return `<section class="revealed-content">${content}<div class="secret-actions">${revealControl}${dedicatedControl}</div></section>`;
+  }
+  function renderConfiguredSecrets(page) {
+    return (page.informacoes || []).map((item, index) => {
+      const itemId = item.id || `informacao-${index + 1}`;
+      const content = `${sessionBadge(item.sessao)}<h3>${escapeHtml(item.titulo || "INFORMAÇÃO")}</h3><div>${item.conteudo || ""}</div>`;
+      if (!isAllowedContent(item.permitidos, item.sessao)) return "";
+      return item.oculto
+        ? renderSecretContent(page.id, itemId, item.titulo, content, { dedicated: true, oculto: true, permitidos: item.permitidos, sessao: item.sessao })
+        : `<section class="revealed-content">${content}${renderDedicatedControl(page.id, itemId, item.titulo, content, { permitidos: item.permitidos, sessao: item.sessao })}</section>`;
+    }).join("");
+  }
+  function createDedicatedPage(source) {
+    const slug = `${source.pageId}-${source.itemId}`.toLocaleLowerCase("pt-BR")
+      .normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+    const id = `pista-${slug}`;
+    const restricted = source.oculto && !isSecretRevealed(source.pageId, source.itemId);
+    const allowedUsers = source.permitidos.length ? ["Mestre", ...source.permitidos.filter(user => user !== "Mestre")] : null;
+    const pageData = {
+      id,
+      tipo: "texto",
+      titulo: `PISTA // ${source.title || source.itemId}`,
+      subtitulo: "ARQUIVO INDIVIDUAL // INVESTIGAÇÃO",
+      sessao: source.sessao || "",
+      conteudo: source.content,
+      origemDedicada: { paginaId: source.pageId, itemId: source.itemId, oculto: source.oculto, permitidos: source.permitidos, sessao: source.sessao || "" },
+      bloqueio: restricted ? { tipo: "restrito_usuarios", permitidos: ["Mestre"] } : allowedUsers ? { tipo: "restrito_usuarios", permitidos: allowedUsers } : null
+    };
+    const existing = pages.find(page => page.id === id);
+    if (existing) Object.assign(existing, pageData);
+    else pages.push(pageData);
+    session.builder = false;
+    renderNavigation();
+    openPage(id);
+    showNotice("PÁGINA DEDICADA", "Página criada para esta pista. Use EXPORTAR CONFIG.JS no modo DEV para salvar a alteração.");
+  }
+  function escapeHtml(value = "") {
+    return String(value).replace(/[&<>"']/g, char => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[char]));
+  }
+  function normalizePublicUrl(value) {
+    const candidate = String(value || "").trim();
+    if (!candidate) return "";
+    try {
+      const url = new URL(candidate);
+      return ["http:", "https:"].includes(url.protocol) ? url.href : "";
+    } catch {
+      return "";
+    }
+  }
+  function mediaUrl(value) {
+    const source = String(value || "").trim();
+    const proxySetting = String(config.CRIS_API_PROXY_URL || "").trim();
+    if (!source || !proxySetting) return source;
+    const target = new URL(source, window.location.href);
+    if (target.origin === window.location.origin || target.protocol !== "https:") return source;
+    const proxyBase = window.CRISImport.normalizeProxyBase(proxySetting);
+    return `${proxyBase}/api/asset?url=${encodeURIComponent(target.href)}`;
+  }
+  function beep(frequency = 660, duration = 0.045) {
+    if (!audio.enabled) return;
+    try {
+      audio.context ||= new (window.AudioContext || window.webkitAudioContext)();
+      const oscillator = audio.context.createOscillator();
+      const gain = audio.context.createGain();
+      oscillator.type = "square";
+      oscillator.frequency.value = frequency;
+      gain.gain.setValueAtTime(0.035, audio.context.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, audio.context.currentTime + duration);
+      oscillator.connect(gain).connect(audio.context.destination);
+      oscillator.start();
+      oscillator.stop(audio.context.currentTime + duration);
+    } catch (error) {
+      console.warn("Áudio do terminal indisponível neste navegador.", error);
+    }
+  }
+  function playBusyTone() {
+    if (!audio.enabled) return;
+    try {
+      audio.context ||= new (window.AudioContext || window.webkitAudioContext)();
+      const context = audio.context;
+      const oscillator = context.createOscillator();
+      const gain = context.createGain();
+      const start = context.currentTime;
+      oscillator.type = "sine";
+      oscillator.frequency.value = 425;
+      oscillator.connect(gain);
+      gain.connect(context.destination);
+      gain.gain.setValueAtTime(0, start);
+      for (let pulse = 0; pulse < 3; pulse++) {
+        gain.gain.setValueAtTime(0.12, start + pulse * 0.8);
+        gain.gain.setValueAtTime(0, start + pulse * 0.8 + 0.38);
+      }
+      oscillator.start(start);
+      oscillator.stop(start + 2.2);
+    } catch (error) {
+      console.warn("Não foi possível reproduzir o sinal da linha telefônica.", error);
+    }
+  }
+  function showNotice(title, text) {
+    $("#notice-title").textContent = title || "DESCOBERTA";
+    $("#notice-body").textContent = text || "";
+    $("#notice-dialog").showModal();
+    beep(790);
+  }
+  function openPage(id) {
+    const page = pages.find(item => item.id === id);
+    if (!page) return;
+    if ((!session.master && (page.oculto || isSessionHidden(page.sessao))) || (page.bloqueio?.tipo === "restrito_usuarios" && !page.bloqueio.permitidos.includes(session.user))) {
+      const fallback = pages.find(candidate => candidate.id !== id && (session.master || !candidate.oculto) &&
+        (!candidate.bloqueio || candidate.bloqueio.tipo !== "restrito_usuarios" || candidate.bloqueio.permitidos.includes(session.user)));
+      if (fallback) openPage(fallback.id);
+      return;
+    }
+    if (session.pageId && session.pageId !== id) session.previousPageId = session.pageId;
+    if (session.pageId !== id) session.imageSide = "frente";
+    clearSequenceTimers();
+    session.mapPlacingLight = false;
+    if (physicsFrame !== null) cancelAnimationFrame(physicsFrame);
+    physicsFrame = null;
+    if (mapRuntime) { mapRuntime.dispose(); mapRuntime = null; }
+    session.pageId = id;
+    const focusedPage = ["mapa_3d", "modelo3d"].includes(page.tipo) || Boolean(page.origemDedicada);
+    document.body.classList.toggle("dedicated-focus", focusedPage);
+    document.body.classList.toggle("tactical-focus", page.tipo === "mapa_3d");
+    document.body.classList.toggle("model-focus", page.tipo === "modelo3d");
+    session.sequence = [];
+    $("#crumb").textContent = page.titulo;
+    $("#page-content").innerHTML = "";
+    renderNavigation();
+    renderPage(page);
+    beep(520);
+  }
+  function exitFocusedPage() {
+    const target = session.previousPageId && session.previousPageId !== session.pageId
+      ? session.previousPageId
+      : pages.find(page => page.id !== session.pageId)?.id || config.PAGINA_PADRAO;
+    openPage(target);
+  }
+  function renderNavigation() {
+    const nav = $("#page-nav");
+    const available = pages.filter(page => {
+      const lock = page.bloqueio;
+      return (session.master || (!page.oculto && !isSessionHidden(page.sessao))) &&
+        !(lock && lock.tipo === "restrito_usuarios" && !lock.permitidos.includes(session.user));
+    });
+    $("#page-count").textContent = String(available.length).padStart(2, "0");
+    let previousSession = null;
+    nav.innerHTML = available.map(page => {
+      const sessionName = page.sessao?.trim() || "SEM SESSÃO";
+      const locked = page.bloqueio && page.bloqueio.tipo !== "restrito_usuarios" && !session.unlocked.has(page.id);
+      const active = page.id === session.pageId;
+      const heading = sessionName !== previousSession ? `<div class="nav-session-heading">${escapeHtml(sessionName)}</div>` : "";
+      previousSession = sessionName;
+      return `${heading}<button class="nav-item ${active ? "active" : ""}" data-page="${escapeHtml(page.id)}"><span class="nav-icon">${locked ? "▣" : "›"}</span><span>${escapeHtml(page.titulo)}</span>${locked ? '<span class="lock-mark">LOCK</span>' : ""}</button>`;
+    }).join("");
+    nav.onclick = event => {
+      const button = event.target.closest("[data-page]");
+      if (button) requestPage(button.dataset.page);
+    };
+  }
+  function requestPage(id) {
+    const page = pages.find(item => item.id === id);
+    if (!page) return;
+    if (!session.master && (page.oculto || isSessionHidden(page.sessao))) return;
+    if (session.pageId !== id) clearSequenceTimers();
+    const lock = page.bloqueio;
+    if (!lock) return openPage(id);
+    if (lock.tipo === "restrito_usuarios") {
+      if (lock.permitidos.includes(session.user)) openPage(id);
+      return;
+    }
+    if (session.unlocked.has(id)) return openPage(id);
+    if (lock.tipo === "senha") {
+      const answer = prompt(`ARQUIVO BLOQUEADO\nDICA: ${lock.dica || "Nenhuma dica disponível."}\n\nINSIRA A PALAVRA-CHAVE:`);
+      if (answer === null) return;
+      if (answer.trim().toLocaleLowerCase("pt-BR") === String(lock.senha).toLocaleLowerCase("pt-BR")) {
+        session.unlocked.add(id);
+        openPage(id);
+      } else showNotice("ACESSO NEGADO", "Chave inválida. A tentativa foi registrada.");
+      return;
+    }
+    if (lock.tipo === "cliques_sequencia") {
+      session.pageId = id;
+      session.sequence = [];
+      renderNavigation();
+      renderSequenceLock(page);
+    }
+  }
+  function renderSequenceLock(page) {
+    session.sequence = [];
+    session.patternVisited = new Set();
+    $("#crumb").textContent = page.titulo;
+    $("#page-content").innerHTML = `<div class="page-heading"><div class="eyebrow">ARQUIVO CRIPTOGRAFADO // PADRÃO 3×3</div><h1>${escapeHtml(page.titulo)}</h1><p>INSIRA A SEQUÊNCIA DE ACESSO</p></div><div class="sequence-grid" aria-label="Grade de desbloqueio">${["topo-esquerda", "topo-centro", "topo-direita", "meio-esquerda", "centro", "meio-direita", "baixo-esquerda", "baixo-centro", "baixo-direita"].map(zone => `<button data-zone="${zone}" aria-label="${zone}"></button>`).join("")}</div><p id="sequence-feedback" class="message">PADRÃO AGUARDANDO // ERRO SÓ É INDICADO APÓS A TENTATIVA</p>`;
+    const feedback = $("#sequence-feedback");
+    const failAttempt = () => {
+      clearSequenceTimers();
+      session.sequence = [];
+      session.patternVisited.clear();
+      $$(".sequence-grid button").forEach(item => item.classList.remove("selected"));
+      feedback.textContent = "PADRÃO INCORRETO // TENTE NOVAMENTE";
+      beep(180, 0.12);
+    };
+    $(".sequence-grid").onclick = event => {
+      const button = event.target.closest("[data-zone]");
+      if (!button) return;
+      if (session.patternVisited.has(button.dataset.zone)) return;
+      if (sequenceTimeout === null) {
+        const startedAt = Date.now();
+        feedback.textContent = "PADRÃO EM ANÁLISE // 5S";
+        sequenceTimeout = setTimeout(failAttempt, 5000);
+        sequenceCountdown = setInterval(() => {
+          const remaining = Math.max(0, Math.ceil(5 - (Date.now() - startedAt) / 1000));
+          feedback.textContent = `PADRÃO EM ANÁLISE // ${remaining}S`;
+        }, 200);
+      }
+      const expected = page.bloqueio.zonas;
+      session.patternVisited.add(button.dataset.zone);
+      session.sequence.push(button.dataset.zone);
+      button.classList.add("selected");
+      const isCorrectPrefix = session.sequence.every((zone, index) => zone === expected[index]);
+      if (isCorrectPrefix && session.sequence.length === expected.length) {
+        clearSequenceTimers();
+        session.unlocked.add(page.id);
+        feedback.textContent = "PADRÃO ACEITO // ACESSO LIBERADO";
+        setTimeout(() => openPage(page.id), 300);
+        return;
+      }
+      feedback.textContent = `PADRÃO EM ANÁLISE // ${session.patternVisited.size}/9 QUADRADOS`;
+      beep(640);
+      if (session.patternVisited.size === 9) failAttempt();
+    };
+  }
+  function clearSequenceTimers() {
+    if (sequenceTimeout !== null) clearTimeout(sequenceTimeout);
+    if (sequenceCountdown !== null) clearInterval(sequenceCountdown);
+    sequenceTimeout = null;
+    sequenceCountdown = null;
+  }
+  function renderPage(page) {
+    if (physicsFrame !== null) cancelAnimationFrame(physicsFrame);
+    physicsFrame = null;
+    if (mapRuntime) { mapRuntime.dispose(); mapRuntime = null; }
+    dedicatedSources.clear();
+    const content = $("#page-content");
+    const focusedPage = ["mapa_3d", "modelo3d"].includes(page.tipo) || Boolean(page.origemDedicada);
+    const visualHotspots = ["mapa_interativo", "imagem_clicavel", "modelo3d"].includes(page.tipo);
+    const builderTools = session.master && session.dev && !focusedPage
+      ? `<div class="builder-toolbar">${visualHotspots ? `<button id="builder-toggle" class="secondary-button">${session.builder ? "[ SAIR DO CONSTRUTOR ]" : "[+ ADICIONAR PONTO INTERATIVO]"}</button><span>Modo construtor: clique na imagem ou no modelo para posicionar.</span>` : '<button type="button" class="secondary-button" data-add-interactive-point>[+ ADICIONAR PONTO DE CLIQUE]</button>'}${["mapa_interativo", "imagem_clicavel"].includes(page.tipo) ? '<button id="image-sides-edit" class="secondary-button">[ EDITAR FRENTE / VERSO ]</button>' : ""}${["texto", "relatorio"].includes(page.tipo) ? '<button id="audio-manager" class="secondary-button">[+ ADICIONAR / EDITAR ÁUDIO]</button>' : ""}<button id="export-config" class="secondary-button">[ EXPORTAR CONFIG.JS ]</button></div>` : "";
+    const header = `<div class="page-heading"><div class="eyebrow">${escapeHtml(page.subtitulo || `ARQUIVO // ${page.tipo.toUpperCase()}`)}${sessionBadge(page.sessao)}</div><h1>${escapeHtml(page.titulo)}</h1><div class="heading-rule"></div></div>`;
+    let body = "";
+    if (page.tipo === "texto" || page.tipo === "relatorio") {
+      const protocol = config.PROTOCOLO_ATIVO;
+      const protocolMarkup = `<b>${escapeHtml(protocol.titulo)}</b><br>${escapeHtml(protocol.texto)}`;
+      const text = (page.conteudo || "").replaceAll("{{usuario}}", escapeHtml(session.user)).replaceAll("{{PROTOCOLO_ATIVO}}", protocolMarkup);
+      const documentContent = `<article class="document ${page.tipo === "relatorio" ? "report" : ""}">${text}</article>`;
+      body = `${page.conteudoOculto ? renderSecretContent(page.id, "conteudo", page.titulo, documentContent) : documentContent}${(page.blocos || []).map((block, index) => renderBlock(block, page, index)).join("")}`;
+    } else if (page.tipo === "modelo3d") body = renderModel(page);
+    else if (page.tipo === "mapa_3d") body = renderMap3D(page);
+    else if (page.tipo === "mapa_interativo" || page.tipo === "imagem_clicavel") body = renderImage(page);
+    else if (page.tipo === "site_investigativo") body = renderSiteClue(page);
+    else if (page.tipo === "telefone_interativo") body = renderPhonePuzzle(page);
+    else if (page.tipo === "fisica_interativa") body = renderPhysics(page);
+    else body = `<div class="callout">TIPO DE PÁGINA NÃO SUPORTADO: ${escapeHtml(page.tipo)}</div>`;
+    if (["mapa_3d", "modelo3d"].includes(page.tipo)) {
+      content.innerHTML = body;
+    } else {
+      const exit = page.origemDedicada ? '<button type="button" class="focus-exit" data-focus-exit>[ VOLTAR AO TERMINAL ]</button>' : "";
+      content.innerHTML = `${exit}${header}${builderTools}${renderConfiguredSecrets(page)}${body}${renderInteractivePoints(page)}`;
+    }
+    bindPageInteractions(page);
+  }
+  function renderBlock(block, page, index) {
+    if (!isAllowedContent(block.permitidos, block.sessao)) return "";
+    let markup = "";
+    let audioEditor = "";
+    if (block.tipo === "log") {
+      const player = block.src
+        ? `<div class="audio-player" data-audio-player data-duration="${escapeHtml(block.duracao || "")}"><audio class="audio-media" preload="metadata" src="${escapeHtml(mediaUrl(block.src))}"></audio><button type="button" class="audio-play" data-audio-play aria-label="Reproduzir áudio">▶</button><input class="audio-seek" data-audio-seek type="range" min="0" max="1000" step="1" value="0" aria-label="Posição do áudio" disabled><span class="audio-time" data-audio-time>00:00 / ${escapeHtml(block.duracao || "--:--")}</span><span class="audio-player-message" data-audio-message aria-live="polite"></span></div>`
+        : `<div class="audio-wave" aria-hidden="true">${Array.from({ length: 42 }, (_, i) => `<i style="--h:${20 + ((i * 17 + 13) % 70)}%"></i>`).join("")}</div>`;
+      markup = `<div class="audio-log"><div class="audio-icon">▶</div><div class="audio-meta"><b>${escapeHtml(block.titulo)}</b><span>ÁUDIO RECUPERADO // ${escapeHtml(block.duracao || "00:00")}</span>${player}${block.texto ? `<p>${escapeHtml(block.texto)}</p>` : ""}</div></div>`;
+      if (canManageSecrets()) audioEditor = `<button type="button" class="audio-edit-icon" data-audio-edit="${index}" aria-label="Editar áudio" title="Editar áudio">▧</button>`;
+    }
+    if (block.tipo === "imagem") markup = `<figure class="evidence-image"><figcaption>${escapeHtml(block.titulo)}${canManageSecrets() ? `<button type="button" class="image-edit-icon" data-edit-image-block="${escapeHtml(block.id || `bloco-${index + 1}`)}" aria-label="Alterar imagem" title="Alterar imagem">▧</button>` : ""}</figcaption><img src="${escapeHtml(mediaUrl(block.src))}" alt="${escapeHtml(block.alt)}"><small>${escapeHtml(block.legenda || "")}</small></figure>`;
+    if (!markup) return "";
+    const blockId = block.id || `bloco-${index + 1}`;
+    const content = `${sessionBadge(block.sessao)}${markup}`;
+    const visibleContent = audioEditor ? content.replace("</b>", `</b>${audioEditor}`) : content;
+    if (!block.oculto) return `${visibleContent}${renderDedicatedControl(page.id, blockId, block.titulo, content, { permitidos: block.permitidos, sessao: block.sessao })}`;
+    return renderSecretContent(page.id, blockId, block.titulo, content, { dedicated: true, oculto: true, permitidos: block.permitidos, sessao: block.sessao });
+  }
+  function setupAudioPlayer(container) {
+    const media = $(".audio-media", container);
+    const playButton = $("[data-audio-play]", container);
+    const seek = $("[data-audio-seek]", container);
+    const timeLabel = $("[data-audio-time]", container);
+    const message = $("[data-audio-message]", container);
+    const durationParts = String(container.dataset.duration || "").split(":").map(Number);
+    const fallbackDuration = durationParts.every(Number.isFinite)
+      ? durationParts.reduce((total, part) => total * 60 + part, 0)
+      : 0;
+    const formatTime = seconds => {
+      if (!Number.isFinite(seconds) || seconds < 0) return "--:--";
+      const total = Math.floor(seconds);
+      const hours = Math.floor(total / 3600);
+      const minutes = Math.floor((total % 3600) / 60);
+      const remaining = total % 60;
+      return hours ? `${hours}:${String(minutes).padStart(2, "0")}:${String(remaining).padStart(2, "0")}` : `${String(minutes).padStart(2, "0")}:${String(remaining).padStart(2, "0")}`;
+    };
+    const getDuration = () => Number.isFinite(media.duration) && media.duration > 0 ? media.duration : fallbackDuration;
+    const update = () => {
+      const duration = getDuration();
+      const progress = duration > 0 ? Math.min(1, Math.max(0, media.currentTime / duration)) : 0;
+      seek.value = String(Math.round(progress * 1000));
+      seek.style.setProperty("--audio-progress", `${progress * 100}%`);
+      seek.disabled = !(Number.isFinite(media.duration) && media.duration > 0);
+      timeLabel.textContent = `${formatTime(media.currentTime)} / ${formatTime(duration)}`;
+      playButton.textContent = media.paused ? "▶" : "Ⅱ";
+      playButton.setAttribute("aria-label", media.paused ? "Reproduzir áudio" : "Pausar áudio");
+    };
+    playButton.onclick = () => {
+      message.textContent = "";
+      if (media.paused) {
+        try {
+          const playback = media.play();
+          if (playback && typeof playback.catch === "function") {
+            playback.catch(error => {
+              message.textContent = `Não foi possível reproduzir o áudio: ${error.message}`;
+              update();
+            });
+          }
+        } catch (error) {
+          message.textContent = `Não foi possível reproduzir o áudio: ${error.message}`;
+          update();
+        }
+      } else media.pause();
+    };
+    seek.oninput = () => {
+      if (!Number.isFinite(media.duration) || media.duration <= 0) return;
+      media.currentTime = (Number(seek.value) / 1000) * media.duration;
+      update();
+    };
+    ["loadedmetadata", "durationchange", "timeupdate", "play", "pause", "ended", "seeked"].forEach(type => media.addEventListener(type, update));
+    media.addEventListener("error", () => {
+      message.textContent = "ARQUIVO DE ÁUDIO INDISPONÍVEL OU EM FORMATO NÃO SUPORTADO.";
+      update();
+    });
+    update();
+  }
+  function renderImage(page) {
+    const side = session.imageSide || "frente";
+    const imageSrc = side === "frente"
+      ? (Object.prototype.hasOwnProperty.call(page, "imagemFrente") ? page.imagemFrente : page.imagem || page.src || "")
+      : page.imagemVerso || "";
+    const imageAlt = side === "frente"
+      ? page.altFrente || page.alt || page.titulo
+      : page.altVerso || page.alt || `${page.titulo} // VERSO`;
+    const spots = (page.hotspots || []).map((spot, index) => ({ spot, index }))
+      .filter(({ spot }) => (spot.lado || "frente") === side);
+    const permittedSpots = spots.filter(({ spot }) => isAllowedContent(spot.permitidos, spot.sessao));
+    const visibleSpots = permittedSpots.filter(({ spot, index }) => !spot.oculto || isSecretRevealed(page.id, spot.id || `hotspot-${index + 1}`));
+    const hiddenSpots = permittedSpots.filter(({ spot, index }) => spot.oculto && !isSecretRevealed(page.id, spot.id || `hotspot-${index + 1}`));
+    const hiddenContent = hiddenSpots.map(({ spot, index }) => renderSecretContent(page.id, spot.id || `hotspot-${index + 1}`, spot.titulo || `PONTO ${index + 1}`, `<p>${escapeHtml(spot.acao?.texto || "Pista interativa lacrada.")}</p>`, { dedicated: true, oculto: true, permitidos: spot.permitidos, sessao: spot.sessao })).join("");
+    const dedicatedControls = permittedSpots.filter(({ spot, index }) => !spot.oculto || isSecretRevealed(page.id, spot.id || `hotspot-${index + 1}`))
+      .map(({ spot, index }) => renderDedicatedControl(page.id, spot.id || `hotspot-${index + 1}`, spot.titulo || `PONTO ${index + 1}`, `<p>${escapeHtml(spot.acao?.texto || "Pista interativa.")}</p>`, { permitidos: spot.permitidos, sessao: spot.sessao }))
+      .join("");
+    const image = imageSrc
+      ? `<img src="${escapeHtml(mediaUrl(imageSrc))}" alt="${escapeHtml(imageAlt)}">`
+      : `<div class="image-side-empty">${side === "verso" ? "VERSO SEM IMAGEM" : "FRENTE SEM IMAGEM"}${canManageSecrets() ? " // CONFIGURE NO MODO DEV" : ""}</div>`;
+    return `<div class="image-side-switcher"><button type="button" class="${side === "frente" ? "active" : ""}" data-image-side="frente">FRENTE</button><button type="button" class="${side === "verso" ? "active" : ""}" data-image-side="verso">VERSO</button><span>${session.builder ? "CLIQUE EM UM PONTO PARA EDITÁ-LO OU NO DOCUMENTO PARA ADICIONAR." : "CLIQUE NA IMAGEM PARA LER A TRANSCRIÇÃO."}</span></div><div class="image-stage ${session.builder ? "builder-active" : ""}" id="image-stage">${image}${visibleSpots.map(({ spot, index }) => `<button class="hotspot ${spot.marcadorOculto ? "invisible-spot" : ""}" style="left:${Number(spot.x)}%;top:${Number(spot.y)}%" data-hotspot="${index}" aria-label="${escapeHtml(spot.titulo || "Investigar")}">${spot.marcadorOculto ? "" : `<span>${escapeHtml(spot.titulo || `PONTO ${index + 1}`)}</span>`}</button>`).join("")}<div class="image-coordinates hidden" id="image-coordinates"></div></div>${hiddenContent}${dedicatedControls}<p class="caption">EVIDÊNCIA DOCUMENTAL // FRENTE E VERSO</p>`;
+  }
+  function renderModel(page) {
+    const mobileDevice = window.matchMedia("(max-width: 700px)").matches || navigator.maxTouchPoints > 1;
+    const modelSource = mediaUrl(mobileDevice && page.modeloMobile ? page.modeloMobile : page.modelo || page.src || "");
+    const spots = page.hotspots || [];
+    const markerHtml = spots.map((spot, index) => {
+      if (!isAllowedContent(spot.permitidos, spot.sessao)) return "";
+      if (spot.oculto && !isSecretRevealed(page.id, spot.id || `hotspot-${index + 1}`)) return "";
+      if (!spot.position || !spot.normal) return "";
+      return `<button slot="hotspot-hs-${index}" class="model-hotspot ${spot.marcadorOculto ? "invisible-spot" : ""}" data-hotspot="${index}" data-position="${escapeHtml(spot.position)}" data-normal="${escapeHtml(spot.normal)}" aria-label="${escapeHtml(spot.titulo || "Investigar")}">${spot.marcadorOculto ? "" : escapeHtml(spot.titulo || `PONTO ${index + 1}`)}</button>`;
+    }).join("");
+    const builder = session.master && session.dev
+      ? `<button id="builder-toggle" class="secondary-button">${session.builder ? "SAIR DO CONSTRUTOR" : "+ ADICIONAR PONTO"}</button><button id="export-config" class="secondary-button">EXPORTAR CONFIG.JS</button>`
+      : "";
+    return `<div class="model-focus-view"><div class="model-focus-toolbar"><button type="button" class="secondary-button" data-focus-exit>[ VOLTAR AO TERMINAL ]</button><strong>${escapeHtml(page.titulo)}</strong>${builder}</div><div class="model-frame"><model-viewer id="model-viewer" src="${escapeHtml(modelSource)}" alt="${escapeHtml(page.titulo)}" loading="eager" reveal="auto" camera-controls interaction-prompt="auto" touch-action="none" shadow-intensity="0.35" exposure="0.8" auto-rotate>${markerHtml}</model-viewer><div class="model-overlay">ARRASTE PARA ROTACIONAR <span>ROLE PARA ZOOM</span></div></div>${renderInteractivePoints(page)}</div>`;
+  }
+  function renderMap3D(page) {
+    const participants = sessionManager.getParticipantes();
+    const tokenTargets = [...new Map([
+      ...participants.map(person => [person.id, person.nome]),
+      ...(page.tokens || []).map(token => [token.participanteId, token.nome || token.participanteId])
+    ]).entries()];
+    const lightTargets = [
+      ...tokenTargets.map(([id, name]) => `<option value="token:${escapeHtml(id)}">${escapeHtml(name)} // PERSONAGEM</option>`),
+      ...(page.iluminacoes || []).map((light, index) => `<option value="light:${escapeHtml(light.id || index)}">${escapeHtml(light.id || `LUZ ${index + 1}`)} // FONTE</option>`)
+    ].join("");
+    const builder = session.master && session.dev ? `
+      <button type="button" class="secondary-button" data-add-interactive-point>+ PONTO DE CLIQUE</button>
+      <button id="map3d-editor-toggle" class="secondary-button">CONSTRUTOR DE CENA</button>
+      <button id="map3d-add-light" class="secondary-button">${session.mapPlacingLight ? "CANCELAR LUZ" : "+ POSICIONAR LUZ"}</button>
+      <button id="map3d-export" class="secondary-button">EXPORTAR CONFIG.JS</button>` : "";
+    const editor = session.master && session.dev ? `
+      <section id="map3d-editor-panel" class="map3d-editor-panel hidden" aria-label="Construtor visual do mapa">
+        <div class="map3d-editor-heading"><b>CONSTRUTOR DE CENA</b><button type="button" id="map3d-editor-close" aria-label="Fechar construtor">×</button></div>
+        <div class="map3d-editor-section">
+          <b>GRADE MODULAR</b>
+          <div class="map3d-grid-controls"><span>LARGURA</span><button type="button" data-map3d-grid="largura:-1">−</button><button type="button" data-map3d-grid="largura:1">+</button><span>PROFUNDIDADE</span><button type="button" data-map3d-grid="profundidade:-1">−</button><button type="button" data-map3d-grid="profundidade:1">+</button></div>
+        </div>
+        <div class="map3d-editor-section">
+          <b>FERRAMENTA DE CENA</b>
+          <div class="map3d-tool-grid">
+            <button type="button" data-map3d-tool="select" class="active">SELECIONAR</button>
+            <button type="button" data-map3d-tool="parede">PAREDE</button>
+            <button type="button" data-map3d-tool="porta">PORTA</button>
+            <button type="button" data-map3d-tool="janela">JANELA</button>
+            <button type="button" data-map3d-tool="fumaca">FUMAÇA</button>
+            <button type="button" data-map3d-tool="piso">SELECIONAR PISO</button>
+          </div>
+          <label>ORIENTAÇÃO DA PAREDE<select id="map3d-wall-axis"><option value="x">EIXO X</option><option value="z">EIXO Z</option></select></label>
+          <label>PNG DE PAREDE / PORTA<input id="map3d-wall-image" type="text" placeholder="./mapas/parede.png"></label>
+          <label>FUNDO PRETO // LARGURA <input id="map3d-wall-back" type="range" min="0" max="0.8" step="0.05" value="0.15"></label>
+          <button type="button" id="map3d-structure-apply" class="secondary-button">APLICAR À ESTRUTURA SELECIONADA</button>
+          <button type="button" id="map3d-door-toggle" class="secondary-button" disabled>ABRIR / FECHAR PORTA</button>
+          <p id="map3d-structure-status" class="map3d-editor-status">Clique numa célula para adicionar estrutura; selecione uma estrutura para editar.</p>
+        </div>
+        <div class="map3d-editor-section">
+          <b>PINTURA DE PISO</b>
+          <label>IMAGEM DO PISO<input id="map3d-floor-image" type="text" placeholder="./mapas/piso.png"></label>
+          <label>MODO<select id="map3d-floor-mode"><option value="tile">REPETIR POR CÉLULA</option><option value="mapa">IMAGEM ÚNICA NO MAPA</option></select></label>
+          <div class="map3d-tool-grid"><button type="button" id="map3d-floor-apply" class="secondary-button" disabled>PINTAR CÉLULAS SELECIONADAS</button><button type="button" id="map3d-floor-set-map" class="secondary-button">APLICAR AO MAPA INTEIRO</button><button type="button" id="map3d-floor-clear" class="secondary-button">LIMPAR PINTURA LOCAL</button></div>
+          <p id="map3d-floor-status" class="map3d-editor-status">Ative SELECIONAR PISO e arraste pelas células.</p>
+        </div>
+        <div class="map3d-editor-section">
+          <b>ILUMINAÇÃO DINÂMICA</b>
+          <label>PERSONAGEM / FONTE<select id="map3d-light-target">${lightTargets}</select></label>
+          <label>TIPO DA FONTE<select id="map3d-light-kind"><option value="feixe">FEIXE DIRECIONAL</option><option value="ambiente">LUZ PONTUAL</option></select></label>
+          <label>ALCANCE <input id="map3d-light-range" type="range" min="0.5" max="20" step="0.5" value="6"></label>
+          <label>INTENSIDADE <input id="map3d-light-intensity" type="range" min="0" max="20" step="0.5" value="9"></label>
+          <label>ABERTURA DO FEIXE <input id="map3d-light-angle" type="range" min="0.08" max="1.3" step="0.02" value="0.55"></label>
+          <label>DIREÇÃO <input id="map3d-light-direction" type="range" min="-3.14" max="3.14" step="0.05" value="0"></label>
+          <button type="button" id="map3d-light-apply" class="secondary-button">SALVAR PARÂMETROS DA LUZ</button>
+        </div>
+        <div class="map3d-editor-section">
+          <b>NÉVOA AMBIENTAL</b>
+          <label class="inline-check"><input id="map3d-fog-enabled" type="checkbox"> ATIVAR NÉVOA PERSISTENTE</label>
+          <label>TIPO<select id="map3d-fog-type"><option value="baixa">BAIXA // CAMADA DE NÉVOA</option><option value="espessa">ESPESSA // NÉVOA GLOBAL</option></select></label>
+          <div class="map3d-fog-fields"><label>COR<input id="map3d-fog-color" type="color" value="#87938b"></label><label>DENSIDADE<input id="map3d-fog-density" type="range" min="0.005" max="0.08" step="0.005" value="0.025"></label><label>ALTURA<input id="map3d-fog-height" type="range" min="0.2" max="1.4" step="0.05" value="0.65"></label></div>
+          <button type="button" id="map3d-fog-save" class="secondary-button">SALVAR CONFIGURAÇÃO DA NÉVOA</button>
+          <p class="map3d-editor-status">Clique numa fumaça pontual para removê-la enquanto o construtor está aberto.</p>
+        </div>
+      </section>` : "";
+    return `<div class="map3d-focus-view"><div class="map3d-toolbar"><span>${escapeHtml(page.titulo)} // ARRASTE PARA GIRAR • SCROLL PARA ZOOM</span><div>${builder}<button id="map3d-reset" class="secondary-button">CENTRALIZAR CÂMERA</button><button type="button" class="secondary-button" data-focus-exit>[ VOLTAR AO TERMINAL ]</button></div></div>${editor}<div id="map3d-view" class="map3d-view" style="height:${Math.max(360, Number(page.altura) || 520)}px"><div class="map3d-loading">INICIALIZANDO CENA 3D...</div></div><p id="map3d-distance" class="map3d-distance" aria-live="polite">CTRL + ARRASTE NO MAPA PARA MEDIR // 6 QUADRADOS = 9 M</p>${renderInteractivePoints(page)}</div>`;
+  }
+  function renderInteractivePoints(page) {
+    const points = (page.pontosInterativos || []).map((point, index) => ({ point, index }))
+      .filter(({ point }) => isAllowedContent(point.permitidos, point.sessao))
+      .filter(({ point, index }) => !point.oculto || isSecretRevealed(page.id, point.id || `ponto-${index + 1}`));
+    if (!points.length) return "";
+    const controls = points.map(({ point, index }) => {
+      const title = point.titulo || `PONTO ${index + 1}`;
+      const markerClass = point.marcadorOculto ? "invisible-spot" : "";
+      const edit = canManageSecrets()
+        ? `<button type="button" class="interactive-point-edit" data-edit-interactive-point="${index}">EDITAR</button>`
+        : "";
+      return `<div class="interactive-point-entry"><button type="button" class="interactive-point ${markerClass}" data-interactive-point="${index}" aria-label="${escapeHtml(title)}" title="${point.marcadorOculto ? "" : escapeHtml(title)}">${point.marcadorOculto ? "" : escapeHtml(title)}</button>${edit}</div>`;
+    }).join("");
+    const hiddenOnly = !canManageSecrets() && points.every(({ point }) => point.marcadorOculto);
+    const heading = hiddenOnly ? "" : "<h2>PONTOS DE INVESTIGAÇÃO</h2>";
+    return `<section class="interactive-points ${canManageSecrets() ? "dev-points" : ""} ${hiddenOnly ? "hidden-only-points" : ""}" aria-label="Pontos de investigação">${heading}<div class="interactive-point-list">${controls}</div></section>`;
+  }
+  function renderSiteClue(page) {
+    const source = page.codigoSite || "<!doctype html><html lang=\"pt-BR\"><meta charset=\"utf-8\"><title>Arquivo</title><body><h1>ARQUIVO NÃO CONFIGURADO</h1></body></html>";
+    return `<iframe class="site-clue-frame" title="${escapeHtml(page.titulo)}" sandbox="allow-scripts allow-forms" referrerpolicy="no-referrer" srcdoc="${escapeHtml(source)}"></iframe>`;
+  }
+  function renderPhonePuzzle(page) {
+    const digits = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "*", "0", "#"];
+    return `<section class="phone-puzzle" aria-label="Telefone fixo interativo"><div class="phone-puzzle-display"><span>LINHA // TERMINAL ANALÓGICO</span><output id="phone-number" aria-live="polite"></output><p id="phone-feedback">ARRASTE SOBRE OS DÍGITOS PARA DISCÁ-LOS</p></div><div id="phone-keypad" class="phone-keypad">${digits.map(digit => `<button type="button" class="phone-digit" data-phone-digit="${digit}" aria-label="Discar ${digit}">${digit}</button>`).join("")}</div><div class="phone-actions"><button type="button" id="phone-reset" class="secondary-button">LIMPAR NÚMERO</button></div></section>`;
+  }
+  function setupPhonePuzzle(page) {
+    const keypad = $("#phone-keypad");
+    const numberDisplay = $("#phone-number");
+    const feedback = $("#phone-feedback");
+    const correctNumber = String(page.numeroCorreto || "").replace(/\D/g, "");
+    if (!correctNumber) {
+      feedback.textContent = "LINHA DESCONECTADA";
+      keypad.setAttribute("aria-disabled", "true");
+      return;
+    }
+    let entered = "";
+    let selectedDigit = "";
+    let dragging = false;
+    let locked = false;
+    const buttons = $$(".phone-digit", keypad);
+    const updateDisplay = () => { numberDisplay.textContent = entered.replace(/./g, "•"); };
+    const reset = () => {
+      entered = "";
+      selectedDigit = "";
+      dragging = false;
+      locked = false;
+      buttons.forEach(button => { button.disabled = false; button.classList.remove("selected"); });
+      updateDisplay();
+      feedback.textContent = "ARRASTE SOBRE OS DÍGITOS PARA DISCÁ-LOS";
+    };
+    const finishCall = () => {
+      locked = true;
+      buttons.forEach(button => { button.disabled = true; });
+      const action = page.acaoAoAcertar || { tipo: "mensagem", texto: "A linha conecta por alguns segundos." };
+      if (entered !== correctNumber) {
+        feedback.textContent = "A LINHA CAI // SINAL DE OCUPADO";
+        playBusyTone();
+        const currentFeedback = feedback;
+        setTimeout(() => { if (currentFeedback.isConnected) reset(); }, 2300);
+        return;
+      }
+      feedback.textContent = "CONEXÃO ESTABELECIDA";
+      beep(780);
+      if (action.tipo === "pagina" && action.pagina) {
+        setTimeout(() => requestPage(action.pagina), 450);
+      } else {
+        if (action.tipo === "audio" && action.audio) {
+          const player = new window.Audio(mediaUrl(action.audio));
+          player.play().catch(error => showNotice("ÁUDIO INDISPONÍVEL", `Não foi possível reproduzir a pista: ${error.message}`));
+        }
+        showNotice(action.titulo || "LINHA CONECTADA", action.texto || (action.tipo === "audio" ? "Uma gravação começa a tocar." : "A linha conecta, mas não há mensagem registrada."));
+      }
+    };
+    const dial = digit => {
+      if (locked) return;
+      if (!/^\d$/.test(digit)) {
+        beep(220, 0.035);
+        return;
+      }
+      entered += digit;
+      updateDisplay();
+      beep(540 + Number(digit) * 24, 0.035);
+      if (entered.length === correctNumber.length) finishCall();
+    };
+    keypad.addEventListener("pointerdown", event => {
+      const button = event.target.closest("[data-phone-digit]");
+      if (!button || locked) return;
+      dragging = true;
+      selectedDigit = button.dataset.phoneDigit;
+      button.classList.add("selected");
+      keypad.setPointerCapture(event.pointerId);
+      event.preventDefault();
+    });
+    keypad.addEventListener("pointermove", event => {
+      if (!dragging) return;
+      const target = document.elementFromPoint(event.clientX, event.clientY)?.closest("[data-phone-digit]");
+      if (target && keypad.contains(target)) {
+        selectedDigit = target.dataset.phoneDigit;
+        buttons.forEach(button => button.classList.toggle("selected", button === target));
+      }
+    });
+    keypad.addEventListener("pointerup", () => {
+      if (!dragging) return;
+      const digit = selectedDigit;
+      dragging = false;
+      buttons.forEach(button => button.classList.remove("selected"));
+      dial(digit);
+    });
+    keypad.addEventListener("pointercancel", () => {
+      dragging = false;
+      selectedDigit = "";
+      buttons.forEach(button => button.classList.remove("selected"));
+    });
+    keypad.addEventListener("click", event => {
+      const button = event.target.closest("[data-phone-digit]");
+      if (button && event.detail === 0) dial(button.dataset.phoneDigit);
+    });
+    $("#phone-reset").onclick = reset;
+  }
+  async function setupMap3D(page) {
+    const mount = $("#map3d-view");
+    const grade = page.grade || {};
+    const gridWidth = Math.max(4, Number(grade.largura) || 14);
+    const gridDepth = Math.max(4, Number(grade.profundidade) || 10);
+    const cell = Math.max(0.5, Number(grade.tamanho) || 1);
+    const participants = sessionManager.getParticipantes();
+    const configuredTokens = (page.tokens || []).filter(token => isAllowedContent(token.permitidos, token.sessao)).map(token => ({ ...token }));
+    const configuredLights = (page.iluminacoes || []).filter((light, index) => isAllowedContent(light.permitidos, light.sessao) && (!light.oculto || isSecretRevealed(page.id, light.id || `luz-${index + 1}`)));
+    const configuredWalls = Array.isArray(page.paredes) ? page.paredes : [];
+    const configuredSmoke = Array.isArray(page.fumacas) ? page.fumacas : [];
+    const assigned = new Set((page.tokens || []).map(token => token.participanteId));
+    const baseTokens = configuredTokens.filter((token, index) => !token.oculto || isSecretRevealed(page.id, token.id || `token-${token.participanteId || index + 1}`));
+    participants.filter(person => !assigned.has(person.id)).forEach((person, index) => {
+      baseTokens.push({ participanteId: person.id, x: (index % 5) - 2, z: Math.floor(index / 5) - 1, cor: person.lado === "ameaca" ? "#bd695d" : "#79b58a", luzRaio: 0.8 });
+    });
+    let savedPositions = {};
+    try { savedPositions = JSON.parse(localStorage.getItem(`cris-map-positions-${page.id}`) || "{}"); }
+    catch (error) { console.warn("Posições salvas do mapa são inválidas; usando a configuração.", error); }
+    const tokens = baseTokens.map(token => ({ ...token, ...(savedPositions[token.participanteId] || {}) }));
+    const tokenInfo = tokens.map(token => ({
+      ...token,
+      participant: participants.find(person => person.id === token.participanteId) || {
+        id: token.participanteId, nome: token.nome || token.participanteId, tipoEntidade: "npc", lado: "neutro"
+      }
+    }));
+    const canMove = session.master && session.dev;
+    $("#map3d-reset").onclick = () => {
+      if (mapRuntime && mapRuntime.resetCamera) mapRuntime.resetCamera();
+    };
+
+    function saveTokenPositions() {
+      const positions = Object.fromEntries(tokenInfo.map(token => [token.participanteId, { x: token.x, z: token.z }]));
+      localStorage.setItem(`cris-map-positions-${page.id}`, JSON.stringify(positions));
+      page.tokens ||= [];
+      tokenInfo.forEach(token => {
+        const existing = page.tokens.find(item => item.participanteId === token.participanteId);
+        if (existing) { existing.x = token.x; existing.z = token.z; }
+        else page.tokens.push({ participanteId: token.participanteId, x: token.x, z: token.z, cor: token.cor, luzRaio: token.luzRaio });
+      });
+    }
+
+    function showDistance(squares) {
+      const meters = squares * 1.5;
+      const format = value => value.toLocaleString("pt-BR", { maximumFractionDigits: 1 });
+      $("#map3d-distance").textContent = `DISTÂNCIA // ${format(squares)} QUADRADOS = ${format(meters)} M`;
+    }
+
+    function renderFallback(reason) {
+      if (!mount.isConnected) return;
+      mount.innerHTML = `<div class="map3d-fallback" style="--map-columns:${gridWidth}"><div class="fallback-grid">${tokenInfo.map(token => `<button class="fallback-token" data-map-token="${escapeHtml(token.participanteId)}" style="--token-color:${escapeHtml(token.cor || "#86ad8b")};left:${Math.max(3, Math.min(97, 50 + token.x / gridWidth * 100))}%;top:${Math.max(3, Math.min(97, 50 + token.z / gridDepth * 100))}%" title="${escapeHtml(token.participant.nome)}">${escapeHtml(token.participant.nome)}</button>`).join("")}</div><div class="map3d-fallback-note">GRADE 2D // Three.js indisponível: ${escapeHtml(reason)}${canMove ? " // arraste tokens para posicionar" : ""}</div></div>`;
+      let activeToken = null;
+      let measureStart = null;
+      const gridPoint = event => {
+        const rect = mount.getBoundingClientRect();
+        return {
+          x: ((event.clientX - rect.left) / rect.width - 0.5) * gridWidth,
+          z: ((event.clientY - rect.top) / rect.height - 0.5) * gridDepth
+        };
+      };
+      mount.onpointerdown = event => {
+        if (event.ctrlKey) {
+          measureStart = gridPoint(event);
+          mount.setPointerCapture(event.pointerId);
+          event.preventDefault();
+          showDistance(0);
+          return;
+        }
+        if (!canMove) return;
+        activeToken = event.target.closest("[data-map-token]");
+        if (activeToken) { mount.setPointerCapture(event.pointerId); event.preventDefault(); }
+      };
+      mount.onpointermove = event => {
+        if (measureStart) {
+          const point = gridPoint(event);
+          showDistance(Math.hypot(point.x - measureStart.x, point.z - measureStart.z));
+          return;
+        }
+        if (!activeToken) return;
+        const rect = mount.getBoundingClientRect();
+        activeToken.style.left = `${100 * (event.clientX - rect.left) / rect.width}%`;
+        activeToken.style.top = `${100 * (event.clientY - rect.top) / rect.height}%`;
+      };
+      mount.onpointerup = event => {
+        if (measureStart) {
+          const point = gridPoint(event);
+          showDistance(Math.hypot(point.x - measureStart.x, point.z - measureStart.z));
+          measureStart = null;
+          return;
+        }
+        if (!activeToken) return;
+        const token = tokenInfo.find(item => item.participanteId === activeToken.dataset.mapToken);
+        const rect = mount.getBoundingClientRect();
+        token.x = ((event.clientX - rect.left) / rect.width - 0.5) * gridWidth;
+        token.z = ((event.clientY - rect.top) / rect.height - 0.5) * gridDepth;
+        activeToken = null;
+        saveTokenPositions();
+      };
+      mount.onpointercancel = () => { measureStart = null; activeToken = null; };
+      mount.onclick = event => {
+        if (event.ctrlKey || !session.master || !session.dev || !session.mapPlacingLight || event.target.closest("[data-map-token]")) return;
+        const rect = mount.getBoundingClientRect();
+        addMapLight(page, ((event.clientX - rect.left) / rect.width - 0.5) * gridWidth, ((event.clientY - rect.top) / rect.height - 0.5) * gridDepth);
+      };
+    }
+
+    try {
+      const threeUrl = "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js";
+      const controlsUrl = "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/controls/OrbitControls.js";
+      const [THREE, controlsModule] = await Promise.all([import(threeUrl), import(controlsUrl)]);
+      if (!mount.isConnected) return;
+      const { OrbitControls } = controlsModule;
+      mount.innerHTML = "";
+      mount.onpointerdown = null; mount.onpointermove = null; mount.onpointerup = null;
+      const scene3d = new THREE.Scene();
+      scene3d.background = new THREE.Color("#090e0c");
+      const fogSettings = page.nevoa || {};
+      const fogDensity = Number(fogSettings.densidade);
+      const normalizedFogDensity = Number.isFinite(fogDensity) ? Math.max(0.001, Math.min(0.12, fogDensity)) : 0.025;
+      if (fogSettings.ativa && fogSettings.tipo === "espessa") {
+        scene3d.fog = new THREE.FogExp2(fogSettings.cor || "#87938b", normalizedFogDensity);
+      }
+      const camera = new THREE.PerspectiveCamera(48, mount.clientWidth / mount.clientHeight, 0.1, 100);
+      camera.position.set(0, Math.max(gridWidth, gridDepth) * 0.8, Math.max(gridWidth, gridDepth) * 0.95);
+      const mobileDevice = window.matchMedia("(max-width: 700px)").matches || navigator.maxTouchPoints > 1;
+      const renderer = new THREE.WebGLRenderer({ antialias: !mobileDevice, alpha: false, powerPreference: mobileDevice ? "low-power" : "high-performance" });
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, mobileDevice ? 1 : 2));
+      renderer.setSize(mount.clientWidth, mount.clientHeight);
+      const hasLightBlockers = configuredWalls.some(item => item.tipo === "parede" || (item.tipo === "porta" && !item.aberta));
+      renderer.shadowMap.enabled = !mobileDevice || hasLightBlockers;
+      renderer.shadowMap.type = mobileDevice ? THREE.BasicShadowMap : THREE.PCFSoftShadowMap;
+      mount.append(renderer.domElement);
+      const controls = new OrbitControls(camera, renderer.domElement);
+      controls.target.set(0, 0, 0);
+      controls.enableDamping = true;
+      controls.maxPolarAngle = Math.PI * 0.48;
+      controls.minDistance = 5;
+      controls.maxDistance = 35;
+      scene3d.add(new THREE.HemisphereLight("#b5c5b2", "#18201b", 1.5));
+      const ambient = new THREE.AmbientLight("#829284", 0.45);
+      scene3d.add(ambient);
+      const floor = new THREE.Mesh(
+        new THREE.PlaneGeometry(gridWidth * cell, gridDepth * cell),
+        new THREE.MeshStandardMaterial({ color: "#171e1a", roughness: 0.92, metalness: 0.05 })
+      );
+      floor.rotation.x = -Math.PI / 2;
+      floor.position.y = -0.035;
+      floor.receiveShadow = true;
+      scene3d.add(floor);
+      const sceneTextureLoader = new THREE.TextureLoader();
+      const loadTexture = (source, onLoad, label) => {
+        if (typeof source !== "string" || !source.trim()) return;
+        sceneTextureLoader.load(mediaUrl(source.trim()), texture => {
+          if (!mount.isConnected) {
+            texture.dispose();
+            return;
+          }
+          texture.colorSpace = THREE.SRGBColorSpace;
+          onLoad(texture);
+        }, undefined, error => {
+          const status = /piso/i.test(label) ? $("#map3d-floor-status") : $("#map3d-structure-status");
+          if (status) status.textContent = `${label.toUpperCase()} FALHOU // VERIFIQUE URL, ALLOWLIST E LIMITE DO PROXY DE MÍDIA.`;
+          console.warn(`${label} não pôde ser carregada; verifique a URL, a allowlist e o limite do proxy de mídia.`, error);
+        });
+      };
+      const floorSettings = page.piso || {};
+      if (floorSettings.imagem) {
+        loadTexture(floorSettings.imagem, texture => {
+          texture.wrapS = texture.wrapT = THREE.RepeatWrapping;
+          texture.repeat.set(floorSettings.modo === "tile" ? gridWidth : 1, floorSettings.modo === "tile" ? gridDepth : 1);
+          floor.material.map = texture;
+          floor.material.color.set("#ffffff");
+          floor.material.needsUpdate = true;
+        }, "Textura global do piso");
+      }
+      (floorSettings.celulas || []).forEach(tileData => {
+        const x = Number(tileData.gx);
+        const z = Number(tileData.gz);
+        const worldX = Number.isFinite(Number(tileData.x)) ? Number(tileData.x) : Number.isInteger(x) ? x + 0.5 - gridWidth / 2 : NaN;
+        const worldZ = Number.isFinite(Number(tileData.z)) ? Number(tileData.z) : Number.isInteger(z) ? z + 0.5 - gridDepth / 2 : NaN;
+        if (!Number.isFinite(worldX) || !Number.isFinite(worldZ)) return;
+        const tile = new THREE.Mesh(
+          new THREE.PlaneGeometry(cell, cell),
+          new THREE.MeshStandardMaterial({ color: tileData.cor || "#171e1a", roughness: 0.92, metalness: 0.05 })
+        );
+        tile.rotation.x = -Math.PI / 2;
+        tile.position.set(worldX * cell, 0.002, worldZ * cell);
+        tile.receiveShadow = true;
+        scene3d.add(tile);
+        if (tileData.imagem) loadTexture(tileData.imagem, texture => {
+          texture.wrapS = texture.wrapT = THREE.RepeatWrapping;
+          tile.material.map = texture;
+          tile.material.color.set("#ffffff");
+          tile.material.needsUpdate = true;
+        }, "Textura de piso selecionada");
+      });
+      const grid = new THREE.GridHelper(Math.max(gridWidth, gridDepth) * cell, Math.max(gridWidth, gridDepth), "#566b59", "#2c382e");
+      grid.position.y = 0.006;
+      scene3d.add(grid);
+      const raycaster = new THREE.Raycaster();
+      const pointer = new THREE.Vector2();
+      const dragPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), -0.48);
+      const intersectPoint = new THREE.Vector3();
+      const tokenMeshes = new Map();
+      const videoElements = [];
+      const tokenImageLoader = new THREE.TextureLoader();
+      const groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+      const structureHitTargets = [];
+      const smokeHitTargets = [];
+      const fogClouds = [];
+      const selectedFloorCells = new Set();
+      const floorSelectionMeshes = new Map();
+      let fogTexture = null;
+      let activeTool = "select";
+      let paintSelecting = false;
+      let selectingStructure = false;
+      let selectedStructureId = null;
+
+      function ensureFogTexture() {
+        if (fogTexture) return fogTexture;
+        const canvas = document.createElement("canvas");
+        canvas.width = canvas.height = 128;
+        const context = canvas.getContext("2d");
+        const gradient = context.createRadialGradient(64, 64, 4, 64, 64, 62);
+        gradient.addColorStop(0, "rgba(255,255,255,0.72)");
+        gradient.addColorStop(0.35, "rgba(255,255,255,0.36)");
+        gradient.addColorStop(1, "rgba(255,255,255,0)");
+        context.fillStyle = gradient;
+        context.fillRect(0, 0, 128, 128);
+        fogTexture = new THREE.CanvasTexture(canvas);
+        fogTexture.colorSpace = THREE.SRGBColorSpace;
+        return fogTexture;
+      }
+
+      function addCloud(id, x, z, radius, height, color, density = 1) {
+        const group = new THREE.Group();
+        group.position.set(x, height, z);
+        group.userData.smokeId = id || "";
+        const texture = ensureFogTexture();
+        const puffs = id ? 9 : 1;
+        for (let index = 0; index < puffs; index += 1) {
+          const sprite = new THREE.Sprite(new THREE.SpriteMaterial({
+            map: texture,
+            color: color || "#a3aaa1",
+            transparent: true,
+            opacity: (id ? 0.18 : 0.075) * density,
+            depthWrite: false
+          }));
+          const phase = index * 2.399;
+          const spread = id ? radius * (0.18 + (index % 4) * 0.14) : 0;
+          sprite.position.set(Math.cos(phase) * spread, id ? ((index % 3) - 1) * 0.13 : 0, Math.sin(phase) * spread);
+          const puffSize = radius * (id ? 0.95 + (index % 3) * 0.28 : 1.8);
+          sprite.scale.set(puffSize, puffSize * (id ? 0.72 : 0.48), 1);
+          sprite.userData.smokeId = id || "";
+          group.add(sprite);
+          if (id) smokeHitTargets.push(sprite);
+        }
+        scene3d.add(group);
+        fogClouds.push({ group, baseY: height, phase: fogClouds.length * 0.9 });
+        return group;
+      }
+
+      function addWallStructure(structure, index) {
+        const type = ["parede", "porta", "janela"].includes(structure.tipo) ? structure.tipo : "parede";
+        const orientation = structure.orientacao === "z" ? "z" : "x";
+        const height = Math.max(0.8, Number(structure.altura) || 2.4);
+        const backing = Math.max(0, Math.min(0.8, Number(structure.fundoPreto) || 0));
+        const id = structure.id || `estrutura-${index + 1}`;
+        const group = new THREE.Group();
+        group.position.set((Number(structure.x) || 0) * cell, 0, (Number(structure.z) || 0) * cell);
+        group.rotation.y = orientation === "z" ? -Math.PI / 2 : 0;
+        group.userData.structureId = id;
+        const markStructure = mesh => {
+          mesh.userData.structureId = id;
+          structureHitTargets.push(mesh);
+          return mesh;
+        };
+        const addPanel = (width, panelHeight, y, opacity = 1, castShadow = false) => {
+          const panel = new THREE.Mesh(
+            new THREE.BoxGeometry(width, panelHeight, 0.12),
+            new THREE.MeshStandardMaterial({ color: "#070a08", roughness: 0.95, transparent: opacity < 1, opacity, depthWrite: opacity === 1 })
+          );
+          panel.position.y = y;
+          panel.castShadow = castShadow;
+          panel.receiveShadow = castShadow;
+          markStructure(panel);
+          group.add(panel);
+          return panel;
+        };
+
+        if (type === "janela") {
+          const openingHeight = Math.min(1.05, height * 0.55);
+          const openingBase = Math.max(0.45, (height - openingHeight) * 0.55);
+          const frameWidth = 0.12;
+          const vertical = new THREE.Mesh(new THREE.BoxGeometry(frameWidth, openingHeight, 0.16), new THREE.MeshStandardMaterial({ color: "#171d19" }));
+          const verticalFar = vertical.clone();
+          vertical.position.set(-cell / 2 + frameWidth / 2, openingBase + openingHeight / 2, 0);
+          verticalFar.position.set(cell / 2 - frameWidth / 2, openingBase + openingHeight / 2, 0);
+          const horizontal = new THREE.Mesh(new THREE.BoxGeometry(cell, frameWidth, 0.16), new THREE.MeshStandardMaterial({ color: "#171d19" }));
+          const horizontalFar = horizontal.clone();
+          horizontal.position.y = openingBase;
+          horizontalFar.position.y = openingBase + openingHeight;
+          const frame = new THREE.Group();
+          frame.add(vertical, verticalFar, horizontal, horizontalFar);
+          frame.children.forEach(mesh => { mesh.castShadow = false; mesh.receiveShadow = false; markStructure(mesh); });
+          group.add(frame);
+          const glass = new THREE.Mesh(
+            new THREE.PlaneGeometry(Math.max(0.2, cell - frameWidth * 2), openingHeight),
+            new THREE.MeshBasicMaterial({ color: "#718c88", transparent: true, opacity: 0.12, side: THREE.DoubleSide, depthWrite: false })
+          );
+          glass.position.y = openingBase + openingHeight / 2;
+          glass.position.z = 0.09;
+          markStructure(glass);
+          group.add(glass);
+        } else {
+          const closedDoor = type === "porta" && !structure.aberta;
+          const doorOpen = type === "porta" && structure.aberta;
+          const wallPanel = addPanel(doorOpen ? 0.14 : cell + backing * 2, height, height / 2, 1, type === "parede" || closedDoor);
+          if (doorOpen) wallPanel.position.x = -cell / 2 + 0.07;
+          if (structure.imagem && !doorOpen) {
+            const imagePlane = new THREE.Mesh(
+              new THREE.PlaneGeometry(cell, height),
+              new THREE.MeshBasicMaterial({ transparent: true, side: THREE.DoubleSide, depthWrite: false })
+            );
+            imagePlane.position.y = height / 2;
+            imagePlane.position.z = 0.071;
+            markStructure(imagePlane);
+            group.add(imagePlane);
+            loadTexture(structure.imagem, texture => {
+              imagePlane.material.map = texture;
+              imagePlane.material.needsUpdate = true;
+            }, `Imagem da ${type}`);
+          }
+          if (type === "porta" && !structure.aberta) wallPanel.castShadow = true;
+        }
+        scene3d.add(group);
+      }
+
+      function addFloorSelectionCell(gx, gz) {
+        const key = `${gx},${gz}`;
+        if (selectedFloorCells.has(key)) return;
+        selectedFloorCells.add(key);
+        const highlight = new THREE.Mesh(
+          new THREE.PlaneGeometry(cell, cell),
+          new THREE.MeshBasicMaterial({ color: "#9fcf91", transparent: true, opacity: 0.28, side: THREE.DoubleSide, depthWrite: false })
+        );
+        highlight.rotation.x = -Math.PI / 2;
+        highlight.position.set((gx + 0.5 - gridWidth / 2) * cell, 0.025, (gz + 0.5 - gridDepth / 2) * cell);
+        scene3d.add(highlight);
+        floorSelectionMeshes.set(key, highlight);
+        const applyButton = $("#map3d-floor-apply");
+        if (applyButton) applyButton.disabled = selectedFloorCells.size === 0;
+        const status = $("#map3d-floor-status");
+        if (status) status.textContent = `${selectedFloorCells.size} CÉLULA(S) SELECIONADA(S). INFORME UMA IMAGEM E APLIQUE.`;
+      }
+
+      configuredWalls.forEach(addWallStructure);
+      if (fogSettings.ativa && fogSettings.tipo === "baixa") {
+        const cloudCount = 28;
+        const lowFogDensity = Math.max(0.1, Math.min(1.8, normalizedFogDensity / 0.025));
+        for (let index = 0; index < cloudCount; index += 1) {
+          const x = ((index * 37) % gridWidth - gridWidth / 2 + 0.5) * cell;
+          const z = ((index * 23) % gridDepth - gridDepth / 2 + 0.5) * cell;
+          addCloud("", x, z, Math.max(gridWidth, gridDepth) * 0.12, Number(fogSettings.altura) || 0.65, fogSettings.cor || "#87938b", lowFogDensity);
+        }
+      }
+      configuredSmoke.forEach((smoke, index) => {
+        addCloud(smoke.id || `fumaca-${index + 1}`, Number(smoke.x) || 0, Number(smoke.z) || 0,
+          Math.max(0.35, Number(smoke.raio) || 1.8), Math.max(0.2, Number(smoke.altura) || 0.8), smoke.cor || "#a3aaa1");
+      });
+
+      function addNameLabel(parent, text, height = 1.65) {
+        const canvas = document.createElement("canvas");
+        canvas.width = 512; canvas.height = 96;
+        const ctx = canvas.getContext("2d");
+        ctx.fillStyle = "#07100de8"; ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.font = "600 38px IBM Plex Mono, monospace";
+        ctx.fillStyle = "#d1d9d2"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+        ctx.fillText(text.slice(0, 22), canvas.width / 2, canvas.height / 2);
+        const texture = new THREE.CanvasTexture(canvas);
+        const label = new THREE.Sprite(new THREE.SpriteMaterial({ map: texture, transparent: true, depthWrite: false }));
+        label.scale.set(1.7, 0.32, 1);
+        label.position.set(0, height, 0);
+        parent.add(label);
+        return label;
+      }
+
+      tokenInfo.forEach(token => {
+        const group = new THREE.Group();
+        group.position.set(Number(token.x) * cell, 0, Number(token.z) * cell);
+        group.userData.participantId = token.participanteId;
+        const color = new THREE.Color(token.cor || (token.participant.lado === "ameaca" ? "#bd695d" : "#79b58a"));
+        const base = new THREE.Mesh(new THREE.CylinderGeometry(0.34, 0.4, 0.18, 24), new THREE.MeshStandardMaterial({ color, roughness: 0.52, emissive: color, emissiveIntensity: 0.16 }));
+        base.position.y = 0.12; base.castShadow = true; base.receiveShadow = true; base.userData.participantId = token.participanteId;
+        const marker = new THREE.Mesh(new THREE.SphereGeometry(0.22, 16, 12), new THREE.MeshStandardMaterial({ color, emissive: color, emissiveIntensity: 0.35 }));
+        marker.position.y = 0.55; marker.castShadow = true; marker.userData.participantId = token.participanteId;
+        group.add(base, marker);
+        const label = addNameLabel(group, token.participant.nome);
+        if (typeof token.imagem === "string" && token.imagem.trim()) {
+          tokenImageLoader.load(mediaUrl(token.imagem.trim()), texture => {
+            if (!mount.isConnected) {
+              texture.dispose();
+              return;
+            }
+            texture.colorSpace = THREE.SRGBColorSpace;
+            const image = texture.image;
+            const aspectRatio = image.height > 0 ? image.width / image.height : 1;
+            const configuredHeight = Number(token.imagemAltura);
+            const spriteHeight = Number.isFinite(configuredHeight) && configuredHeight > 0 ? configuredHeight : 1.45;
+            const sprite = new THREE.Sprite(new THREE.SpriteMaterial({
+              map: texture,
+              transparent: true,
+              alphaTest: 0.08,
+              depthWrite: false
+            }));
+            sprite.scale.set(spriteHeight * aspectRatio, spriteHeight, 1);
+            sprite.position.set(0, spriteHeight / 2 + 0.16, 0);
+            sprite.userData.participantId = token.participanteId;
+            group.remove(marker);
+            group.add(sprite);
+            label.position.y = spriteHeight + 0.28;
+          }, undefined, error => {
+            const status = $("#map3d-structure-status");
+            if (status) status.textContent = `PNG DE ${token.participant.nome.toUpperCase()} FALHOU // VERIFIQUE URL, ALLOWLIST E LIMITE DO PROXY.`;
+            console.warn(`Imagem PNG do token ${token.participant.nome} não pôde ser carregada; verifique a URL, a allowlist e o limite do proxy.`, error);
+          });
+        }
+        const glow = new THREE.PointLight(color, 1.35, Math.max(0, Number(token.luzRaio) || 0), 2);
+        glow.position.set(0, 0.7, 0);
+        group.add(glow);
+
+        if (token.lanterna && token.lanterna.ativa) {
+          const direction = Number(token.lanterna.direcao) || 0;
+          const range = Math.max(0.5, Number(token.lanterna.alcance) || 5);
+          const angle = Math.max(0.08, Math.min(1.2, Number(token.lanterna.angulo) || 0.5));
+          const target = new THREE.Object3D();
+          target.position.set(Math.sin(direction) * range, 0.05, Math.cos(direction) * range);
+          group.add(target);
+          const configuredIntensity = Number(token.lanterna.intensidade);
+          const flashlight = new THREE.SpotLight("#ffe5a7", Number.isFinite(configuredIntensity) ? Math.max(0, configuredIntensity) : 9, range, angle, 0.55, 1.5);
+          flashlight.position.set(0, 0.65, 0);
+          flashlight.target = target;
+          flashlight.castShadow = true;
+          flashlight.shadow.mapSize.set(mobileDevice ? 256 : 512, mobileDevice ? 256 : 512);
+          group.add(flashlight);
+          const shape = new THREE.Shape();
+          shape.moveTo(0, 0);
+          for (let step = 0; step <= 16; step += 1) {
+            const theta = direction - angle + (2 * angle * step) / 16;
+            shape.lineTo(Math.sin(theta) * range, Math.cos(theta) * range);
+          }
+          shape.closePath();
+          const beam = new THREE.Mesh(new THREE.ShapeGeometry(shape), new THREE.MeshBasicMaterial({ color: "#f3d994", transparent: true, opacity: 0.075, side: THREE.DoubleSide, depthWrite: false }));
+          beam.rotation.x = -Math.PI / 2;
+          beam.position.y = 0.018;
+          group.add(beam);
+        }
+
+        if (token.video) {
+          const video = document.createElement("video");
+          video.crossOrigin = "anonymous";
+          video.src = mediaUrl(token.video); video.loop = true; video.muted = true; video.autoplay = true; video.playsInline = true;
+          video.addEventListener("error", () => {
+            const status = $("#map3d-structure-status");
+            if (status) status.textContent = `VÍDEO DE ${token.participant.nome.toUpperCase()} FALHOU // VERIFIQUE URL, ALLOWLIST E LIMITE DO PROXY.`;
+            console.warn(`Vídeo do token ${token.participant.nome} não pôde ser carregado; verifique a URL, a allowlist e o limite do proxy.`);
+          }, { once: true });
+          videoElements.push(video);
+          const videoTexture = new THREE.VideoTexture(video);
+          const videoMesh = new THREE.Mesh(new THREE.PlaneGeometry(0.85, 1.2), new THREE.MeshBasicMaterial({ map: videoTexture, transparent: true, side: THREE.DoubleSide, depthWrite: false }));
+          videoMesh.position.set(0, 0.92, 0);
+          group.add(videoMesh);
+          video.play().catch(error => console.warn(`Vídeo do token ${token.participant.nome} não pôde iniciar.`, error));
+        }
+        scene3d.add(group);
+        tokenMeshes.set(token.participanteId, group);
+      });
+
+      configuredLights.forEach(light => {
+        const x = Number(light.x) * cell;
+        const z = Number(light.z) * cell;
+        const height = Math.max(0.35, Number(light.altura) || 2);
+        const color = new THREE.Color(light.cor || "#e6d79a");
+        const marker = new THREE.Mesh(
+          new THREE.SphereGeometry(0.11, 12, 8),
+          new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.8 })
+        );
+        marker.position.set(x, height, z);
+        scene3d.add(marker);
+        const range = Math.max(0, Number(light.alcance) || 0);
+        if (light.tipo === "feixe") {
+          const direction = Number(light.direcao) || 0;
+          const angle = Math.max(0.08, Math.min(1.3, Number(light.angulo) || 0.5));
+          const target = new THREE.Object3D();
+          target.position.set(x + Math.sin(direction) * range, 0, z + Math.cos(direction) * range);
+          scene3d.add(target);
+          const configuredIntensity = Number(light.intensidade);
+          const intensity = Number.isFinite(configuredIntensity) ? Math.max(0, configuredIntensity) : 1;
+          const spotlight = new THREE.SpotLight(color, intensity, range, angle, 0.65, 1.5);
+          spotlight.position.set(x, height, z);
+          spotlight.target = target;
+          spotlight.castShadow = true;
+          scene3d.add(spotlight);
+          const shape = new THREE.Shape();
+          shape.moveTo(0, 0);
+          for (let step = 0; step <= 18; step += 1) {
+            const theta = direction - angle + (2 * angle * step) / 18;
+            shape.lineTo(Math.sin(theta) * range, Math.cos(theta) * range);
+          }
+          shape.closePath();
+          const cone = new THREE.Mesh(new THREE.ShapeGeometry(shape), new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.08, side: THREE.DoubleSide, depthWrite: false }));
+          cone.rotation.x = -Math.PI / 2;
+          cone.position.set(x, 0.02, z);
+          scene3d.add(cone);
+        } else {
+          const configuredIntensity = Number(light.intensidade);
+          const intensity = Number.isFinite(configuredIntensity) ? Math.max(0, configuredIntensity) : 1;
+          const pointLight = new THREE.PointLight(color, intensity, range, 2);
+          pointLight.position.set(x, height, z);
+          pointLight.castShadow = hasLightBlockers;
+          if (hasLightBlockers) pointLight.shadow.mapSize.set(mobileDevice ? 64 : 128, mobileDevice ? 64 : 128);
+          scene3d.add(pointLight);
+        }
+      });
+
+      let dragged = null;
+      let measureStart = null;
+      let measureLine = null;
+      let animationFrame = null;
+      const resizeObserver = new ResizeObserver(() => {
+        if (!mount.clientWidth || !mount.clientHeight) return;
+        camera.aspect = mount.clientWidth / mount.clientHeight;
+        camera.updateProjectionMatrix();
+        renderer.setSize(mount.clientWidth, mount.clientHeight);
+      });
+      resizeObserver.observe(mount);
+      function pointerPosition(event) {
+        const rect = renderer.domElement.getBoundingClientRect();
+        pointer.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
+        pointer.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
+        raycaster.setFromCamera(pointer, camera);
+      }
+      function updateMeasurement(point) {
+        const squares = Math.hypot((point.x - measureStart.x) / cell, (point.z - measureStart.z) / cell);
+        showDistance(squares);
+        const oldGeometry = measureLine.geometry;
+        measureLine.geometry = new THREE.BufferGeometry().setFromPoints([
+          new THREE.Vector3(measureStart.x, 0.035, measureStart.z),
+          new THREE.Vector3(point.x, 0.035, point.z)
+        ]);
+        oldGeometry.dispose();
+      }
+      function getGridCell() {
+        const gx = Math.max(0, Math.min(gridWidth - 1, Math.floor(intersectPoint.x / cell + gridWidth / 2)));
+        const gz = Math.max(0, Math.min(gridDepth - 1, Math.floor(intersectPoint.z / cell + gridDepth / 2)));
+        return {
+          gx,
+          gz,
+          x: (gx + 0.5 - gridWidth / 2),
+          z: (gz + 0.5 - gridDepth / 2)
+        };
+      }
+      function selectStructure(id) {
+        selectedStructureId = id;
+        const structure = configuredWalls.find(item => (item.id || `estrutura-${configuredWalls.indexOf(item) + 1}`) === id);
+        const panel = $("#map3d-editor-panel");
+        panel?.classList.remove("hidden");
+        if (!structure) return;
+        $("#map3d-wall-axis").value = structure.orientacao === "z" ? "z" : "x";
+        $("#map3d-wall-image").value = structure.imagem || "";
+        $("#map3d-wall-back").value = String(Number(structure.fundoPreto) || 0);
+        $("#map3d-door-toggle").disabled = structure.tipo !== "porta";
+        $("#map3d-door-toggle").textContent = structure.aberta ? "FECHAR PORTA" : "ABRIR PORTA";
+        $("#map3d-structure-status").textContent = `${String(structure.tipo || "parede").toUpperCase()} SELECIONADA // AJUSTE O PNG OU A LARGURA DO FUNDO PRETO.`;
+      }
+      function placeStructure(type) {
+        const cellPosition = getGridCell();
+        page.paredes ||= [];
+        const axis = $("#map3d-wall-axis").value;
+        const existing = page.paredes.find(item =>
+          Math.abs(Number(item.x) - cellPosition.x) < 0.02 &&
+          Math.abs(Number(item.z) - cellPosition.z) < 0.02 &&
+          (item.orientacao || "x") === axis
+        );
+        if (existing && type === "porta" && existing.tipo === "porta") {
+          existing.aberta = !existing.aberta;
+        } else if (existing && type === "parede" && existing.tipo === "parede") {
+          page.paredes = page.paredes.filter(item => item !== existing);
+        } else if (existing) {
+          existing.tipo = type;
+          existing.aberta = false;
+          existing.imagem = $("#map3d-wall-image").value.trim();
+          existing.fundoPreto = Number($("#map3d-wall-back").value);
+        } else {
+          page.paredes.push({
+            id: `estrutura-${Date.now()}`,
+            x: cellPosition.x,
+            z: cellPosition.z,
+            orientacao: axis,
+            tipo: type,
+            aberta: false,
+            altura: 2.4,
+            imagem: $("#map3d-wall-image").value.trim(),
+            fundoPreto: Number($("#map3d-wall-back").value)
+          });
+        }
+        renderPage(page);
+      }
+      function addSmokeAtPoint() {
+        const point = getGridCell();
+        page.fumacas ||= [];
+        page.fumacas.push({
+          id: `fumaca-${Date.now()}`,
+          x: point.x,
+          z: point.z,
+          raio: 1.8,
+          altura: 0.8,
+          cor: "#a3aaa1"
+        });
+        renderPage(page);
+      }
+      renderer.domElement.addEventListener("pointerdown", event => {
+        pointerPosition(event);
+        if (event.ctrlKey) {
+          if (!raycaster.ray.intersectPlane(groundPlane, intersectPoint)) return;
+          measureStart = intersectPoint.clone();
+          if (measureLine) {
+            scene3d.remove(measureLine);
+            measureLine.geometry.dispose();
+            measureLine.material.dispose();
+          }
+          measureLine = new THREE.Line(
+            new THREE.BufferGeometry().setFromPoints([
+              new THREE.Vector3(measureStart.x, 0.035, measureStart.z),
+              new THREE.Vector3(measureStart.x, 0.035, measureStart.z)
+            ]),
+            new THREE.LineBasicMaterial({ color: "#e1c26e", depthTest: false })
+          );
+          measureLine.renderOrder = 5;
+          scene3d.add(measureLine);
+          controls.enabled = false;
+          renderer.domElement.setPointerCapture(event.pointerId);
+          showDistance(0);
+          event.preventDefault();
+          return;
+        }
+        if (session.master && session.dev && session.mapPlacingLight && raycaster.ray.intersectPlane(groundPlane, intersectPoint)) {
+          addMapLight(page, intersectPoint.x / cell, intersectPoint.z / cell);
+          return;
+        }
+        if (canMove && activeTool === "piso" && raycaster.ray.intersectPlane(groundPlane, intersectPoint)) {
+          selectedFloorCells.clear();
+          floorSelectionMeshes.forEach(mesh => { scene3d.remove(mesh); mesh.geometry.dispose(); mesh.material.dispose(); });
+          floorSelectionMeshes.clear();
+          paintSelecting = true;
+          controls.enabled = false;
+          renderer.domElement.setPointerCapture(event.pointerId);
+          const point = getGridCell();
+          addFloorSelectionCell(point.gx, point.gz);
+          event.preventDefault();
+          return;
+        }
+        if (canMove && ["parede", "porta", "janela", "fumaca"].includes(activeTool) &&
+            raycaster.ray.intersectPlane(groundPlane, intersectPoint)) {
+          if (activeTool === "fumaca") addSmokeAtPoint();
+          else placeStructure(activeTool);
+          event.preventDefault();
+          return;
+        }
+        if (canMove && activeTool === "select") {
+          const smokeHit = raycaster.intersectObjects(smokeHitTargets, false)[0];
+          if (smokeHit && smokeHit.object.userData.smokeId) {
+            const smokeId = smokeHit.object.userData.smokeId;
+            page.fumacas = (page.fumacas || []).filter(smoke => smoke.id !== smokeId);
+            renderPage(page);
+            showNotice("FUMAÇA REMOVIDA", "A fumaça pontual foi retirada da cena.");
+            event.preventDefault();
+            return;
+          }
+          const structureHit = raycaster.intersectObjects(structureHitTargets, false)[0];
+          const structureId = structureHit?.object.userData.structureId;
+          if (structureId) {
+            selectStructure(structureId);
+            selectingStructure = true;
+            controls.enabled = false;
+            renderer.domElement.setPointerCapture(event.pointerId);
+            event.preventDefault();
+            return;
+          }
+        }
+        if (!canMove) return;
+        const hits = raycaster.intersectObjects([...tokenMeshes.values()], true);
+        const targetId = hits.map(hit => hit.object.userData.participantId || hit.object.parent?.userData.participantId).find(Boolean);
+        if (!targetId || !raycaster.ray.intersectPlane(dragPlane, intersectPoint)) return;
+        dragged = tokenMeshes.get(targetId);
+        controls.enabled = false;
+        renderer.domElement.setPointerCapture(event.pointerId);
+      });
+      renderer.domElement.addEventListener("pointermove", event => {
+        if (measureStart) {
+          pointerPosition(event);
+          if (raycaster.ray.intersectPlane(groundPlane, intersectPoint)) updateMeasurement(intersectPoint);
+          return;
+        }
+        if (paintSelecting) {
+          pointerPosition(event);
+          if (raycaster.ray.intersectPlane(groundPlane, intersectPoint)) {
+            const point = getGridCell();
+            addFloorSelectionCell(point.gx, point.gz);
+          }
+          return;
+        }
+        if (!dragged) return;
+        pointerPosition(event);
+        if (raycaster.ray.intersectPlane(dragPlane, intersectPoint)) {
+          dragged.position.x = Math.max(-gridWidth * cell / 2, Math.min(gridWidth * cell / 2, intersectPoint.x));
+          dragged.position.z = Math.max(-gridDepth * cell / 2, Math.min(gridDepth * cell / 2, intersectPoint.z));
+        }
+      });
+      renderer.domElement.addEventListener("pointerup", event => {
+        if (measureStart) {
+          pointerPosition(event);
+          if (raycaster.ray.intersectPlane(groundPlane, intersectPoint)) updateMeasurement(intersectPoint);
+          measureStart = null;
+          controls.enabled = true;
+          return;
+        }
+        if (paintSelecting) {
+          paintSelecting = false;
+          controls.enabled = true;
+          return;
+        }
+        if (selectingStructure) {
+          selectingStructure = false;
+          controls.enabled = true;
+          return;
+        }
+        if (!dragged) return;
+        const data = tokenInfo.find(token => token.participanteId === dragged.userData.participantId);
+        data.x = Number((dragged.position.x / cell).toFixed(2));
+        data.z = Number((dragged.position.z / cell).toFixed(2));
+        saveTokenPositions();
+        dragged = null;
+        controls.enabled = true;
+      });
+      renderer.domElement.addEventListener("pointercancel", () => {
+        measureStart = null;
+        paintSelecting = false;
+        selectingStructure = false;
+        dragged = null;
+        controls.enabled = true;
+      });
+      const editorPanel = $("#map3d-editor-panel");
+      if (editorPanel) {
+        $$("#map3d-editor-panel [data-map3d-tool]").forEach(button => {
+          button.onclick = () => {
+            activeTool = button.dataset.map3dTool;
+            $$("#map3d-editor-panel [data-map3d-tool]").forEach(tool => tool.classList.toggle("active", tool === button));
+            $("#map3d-structure-status").textContent = activeTool === "select"
+              ? "Selecione paredes/portas para editar; clique em fumaças para removê-las."
+              : activeTool === "piso"
+                ? "Arraste sobre o mapa para selecionar células de piso."
+                : `Clique numa célula para adicionar ${activeTool.toUpperCase()}.`;
+          };
+        });
+        $$("[data-map3d-grid]").forEach(button => {
+          button.onclick = () => {
+            const [field, rawDelta] = button.dataset.map3dGrid.split(":");
+            page.grade ||= { largura: gridWidth, profundidade: gridDepth, tamanho: cell };
+            const previousWidth = Number(page.grade.largura) || gridWidth;
+            const previousDepth = Number(page.grade.profundidade) || gridDepth;
+            (page.piso?.celulas || []).forEach(tile => {
+              if (!Number.isFinite(Number(tile.x)) && Number.isInteger(Number(tile.gx))) tile.x = Number(tile.gx) + 0.5 - previousWidth / 2;
+              if (!Number.isFinite(Number(tile.z)) && Number.isInteger(Number(tile.gz))) tile.z = Number(tile.gz) + 0.5 - previousDepth / 2;
+            });
+            const current = Number(page.grade[field]) || (field === "largura" ? gridWidth : gridDepth);
+            page.grade[field] = Math.max(4, Math.min(80, current + Number(rawDelta)));
+            if (Number(rawDelta) < 0) {
+              const nextWidth = field === "largura" ? page.grade.largura : gridWidth;
+              const nextDepth = field === "profundidade" ? page.grade.profundidade : gridDepth;
+              const inBounds = (value, size) => Number(value) >= -(size - 1) / 2 && Number(value) <= (size - 1) / 2;
+              page.paredes = (page.paredes || []).filter(item => inBounds(item.x, nextWidth) && inBounds(item.z, nextDepth));
+              page.fumacas = (page.fumacas || []).filter(item => inBounds(item.x, nextWidth) && inBounds(item.z, nextDepth));
+              if (page.piso?.celulas) {
+                page.piso.celulas = page.piso.celulas.filter(item => {
+                  const x = Number.isFinite(Number(item.x)) ? Number(item.x) : Number(item.gx) + 0.5 - gridWidth / 2;
+                  const z = Number.isFinite(Number(item.z)) ? Number(item.z) : Number(item.gz) + 0.5 - gridDepth / 2;
+                  return inBounds(x, nextWidth) && inBounds(z, nextDepth);
+                });
+              }
+              tokenInfo.forEach(token => {
+                token.x = Math.max(-(nextWidth - 1) / 2, Math.min((nextWidth - 1) / 2, Number(token.x) || 0));
+                token.z = Math.max(-(nextDepth - 1) / 2, Math.min((nextDepth - 1) / 2, Number(token.z) || 0));
+              });
+              saveTokenPositions();
+            }
+            renderPage(page);
+          };
+        });
+        $("#map3d-structure-apply").onclick = () => {
+          const structure = page.paredes?.find(item => (item.id || `estrutura-${page.paredes.indexOf(item) + 1}`) === selectedStructureId);
+          if (!structure) {
+            $("#map3d-structure-status").textContent = "SELECIONE UMA ESTRUTURA NO MAPA ANTES DE APLICAR.";
+            return;
+          }
+          structure.imagem = $("#map3d-wall-image").value.trim();
+          structure.fundoPreto = Number($("#map3d-wall-back").value);
+          structure.orientacao = $("#map3d-wall-axis").value;
+          renderPage(page);
+        };
+        $("#map3d-door-toggle").onclick = () => {
+          const door = page.paredes?.find(item => (item.id || `estrutura-${page.paredes.indexOf(item) + 1}`) === selectedStructureId && item.tipo === "porta");
+          if (!door) return;
+          door.aberta = !door.aberta;
+          renderPage(page);
+        };
+        $("#map3d-floor-apply").onclick = () => {
+          const image = $("#map3d-floor-image").value.trim();
+          if (!image) {
+            $("#map3d-floor-status").textContent = "INFORME UMA IMAGEM DE PISO ANTES DE PINTAR.";
+            return;
+          }
+          page.piso ||= { modo: "tile", imagem: "", celulas: [] };
+          page.piso.celulas ||= [];
+          selectedFloorCells.forEach(key => {
+            const [gx, gz] = key.split(",").map(Number);
+            const x = gx + 0.5 - gridWidth / 2;
+            const z = gz + 0.5 - gridDepth / 2;
+            const tile = page.piso.celulas.find(item => Number(item.x) === x && Number(item.z) === z);
+            if (tile) tile.imagem = image;
+            else page.piso.celulas.push({ gx, gz, x, z, imagem: image });
+          });
+          renderPage(page);
+        };
+        $("#map3d-floor-set-map").onclick = () => {
+          const image = $("#map3d-floor-image").value.trim();
+          if (!image) {
+            $("#map3d-floor-status").textContent = "INFORME UMA IMAGEM PARA APLICÁ-LA AO MAPA.";
+            return;
+          }
+          page.piso ||= { modo: "tile", imagem: "", celulas: [] };
+          page.piso.imagem = image;
+          page.piso.modo = $("#map3d-floor-mode").value;
+          renderPage(page);
+        };
+        $("#map3d-floor-clear").onclick = () => {
+          if (!page.piso) return;
+          page.piso.celulas = [];
+          renderPage(page);
+        };
+
+        const lightTarget = $("#map3d-light-target");
+        const numericSetting = (value, fallback) =>
+          value !== undefined && value !== null && value !== "" && Number.isFinite(Number(value)) ? Number(value) : fallback;
+        const syncLightInputs = () => {
+          const [targetType, ...targetParts] = lightTarget.value.split(":");
+          const targetId = targetParts.join(":");
+          const isToken = targetType === "token";
+          const token = isToken ? page.tokens?.find(item => item.participanteId === targetId) : null;
+          const lightIndex = !isToken ? (page.iluminacoes || []).findIndex((item, index) => String(item.id || index) === targetId) : -1;
+          const light = lightIndex >= 0 ? page.iluminacoes[lightIndex] : null;
+          const settings = isToken ? (token?.lanterna || {}) : (light || {});
+          $("#map3d-light-kind").disabled = isToken;
+          $("#map3d-light-kind").value = settings.tipo === "feixe" || isToken ? "feixe" : "ambiente";
+          $("#map3d-light-range").value = String(numericSetting(settings.alcance, isToken ? 6 : 4));
+          $("#map3d-light-intensity").value = String(numericSetting(settings.intensidade, isToken ? 9 : 1.4));
+          $("#map3d-light-angle").value = String(numericSetting(settings.angulo, 0.55));
+          $("#map3d-light-direction").value = String(numericSetting(settings.direcao, 0));
+        };
+        lightTarget.onchange = syncLightInputs;
+        if (lightTarget.options.length) syncLightInputs();
+        $("#map3d-light-apply").onclick = () => {
+          const [targetType, ...targetParts] = lightTarget.value.split(":");
+          const targetId = targetParts.join(":");
+          const lightConfig = {
+            alcance: Number($("#map3d-light-range").value),
+            intensidade: Number($("#map3d-light-intensity").value),
+            angulo: Number($("#map3d-light-angle").value),
+            direcao: Number($("#map3d-light-direction").value)
+          };
+          if (targetType === "token") {
+            page.tokens ||= [];
+            let token = page.tokens.find(item => item.participanteId === targetId);
+            if (!token) {
+              const runtimeToken = tokenInfo.find(item => item.participanteId === targetId);
+              token = { participanteId: targetId, x: runtimeToken ? runtimeToken.x : 0, z: runtimeToken ? runtimeToken.z : 0, cor: runtimeToken?.cor || "#79b58a" };
+              page.tokens.push(token);
+            }
+            token.lanterna = { ...(token.lanterna || {}), ...lightConfig, ativa: true };
+          } else {
+            const index = (page.iluminacoes || []).findIndex((item, itemIndex) => String(item.id || itemIndex) === targetId);
+            if (index < 0) return;
+            page.iluminacoes[index] = { ...page.iluminacoes[index], ...lightConfig, tipo: $("#map3d-light-kind").value };
+          }
+          renderPage(page);
+        };
+        $("#map3d-fog-save").onclick = () => {
+          page.nevoa = {
+            ...(page.nevoa || {}),
+            ativa: $("#map3d-fog-enabled").checked,
+            tipo: $("#map3d-fog-type").value,
+            cor: $("#map3d-fog-color").value,
+            densidade: Number($("#map3d-fog-density").value),
+            altura: Number($("#map3d-fog-height").value)
+          };
+          renderPage(page);
+        };
+        const fog = page.nevoa || {};
+        $("#map3d-fog-enabled").checked = Boolean(fog.ativa);
+        $("#map3d-fog-type").value = fog.tipo === "espessa" ? "espessa" : "baixa";
+        $("#map3d-fog-color").value = fog.cor || "#87938b";
+        $("#map3d-fog-density").value = String(Number(fog.densidade) || 0.025);
+        $("#map3d-fog-height").value = String(Number(fog.altura) || 0.65);
+        $("#map3d-floor-image").value = page.piso?.imagem || "";
+        $("#map3d-floor-mode").value = page.piso?.modo === "mapa" ? "mapa" : "tile";
+      }
+      function animate() {
+        animationFrame = requestAnimationFrame(animate);
+        const time = performance.now() * 0.00035;
+        fogClouds.forEach(cloud => {
+          cloud.group.position.y = cloud.baseY + Math.sin(time + cloud.phase) * 0.035;
+          cloud.group.rotation.y = Math.sin(time * 0.7 + cloud.phase) * 0.025;
+        });
+        controls.update();
+        renderer.render(scene3d, camera);
+      }
+      animate();
+      mapRuntime = {
+        resetCamera() { camera.position.set(0, Math.max(gridWidth, gridDepth) * 0.8, Math.max(gridWidth, gridDepth) * 0.95); controls.target.set(0, 0, 0); controls.update(); },
+        dispose() {
+          cancelAnimationFrame(animationFrame); resizeObserver.disconnect(); controls.dispose();
+          videoElements.forEach(video => { video.pause(); video.removeAttribute("src"); video.load(); });
+          scene3d.traverse(object => {
+            if (object.geometry) object.geometry.dispose();
+            if (object.material) (Array.isArray(object.material) ? object.material : [object.material]).forEach(material => {
+              if (material.map) material.map.dispose();
+              material.dispose();
+            });
+          });
+          renderer.dispose();
+        }
+      };
+    } catch (error) {
+      console.warn("Three.js não carregou; exibindo a grade tática alternativa.", error);
+      renderFallback(error.message || "biblioteca 3D indisponível");
+      mapRuntime = { resetCamera() {},       dispose() { mount.onpointerdown = null; mount.onpointermove = null; mount.onpointerup = null; mount.onclick = null; } };
+    }
+    const editorPanel = $("#map3d-editor-panel");
+    const editorToggle = $("#map3d-editor-toggle");
+    if (editorPanel && editorToggle) editorToggle.onclick = () => editorPanel.classList.toggle("hidden");
+    const editorClose = $("#map3d-editor-close");
+    if (editorClose) editorClose.onclick = () => editorPanel.classList.add("hidden");
+    const addLightButton = $("#map3d-add-light");
+    if (addLightButton) addLightButton.onclick = () => {
+      session.mapPlacingLight = !session.mapPlacingLight;
+      addLightButton.textContent = session.mapPlacingLight ? "CANCELAR POSIÇÃO DA LUZ" : "+ POSICIONAR LUZ NO MAPA";
+    };
+    const exportButton = $("#map3d-export");
+    if (exportButton) exportButton.onclick = exportConfig;
+  }
+
+  function addMapLight(page, x, z) {
+    page.iluminacoes ||= [];
+    page.iluminacoes.push({
+      id: `luz-${Date.now()}`, tipo: "ambiente",
+      x: Number(x.toFixed(2)), z: Number(z.toFixed(2)), altura: 2,
+      cor: "#e6d79a", intensidade: 1.4, alcance: 4
+    });
+    session.mapPlacingLight = false;
+    renderPage(page);
+    showNotice("LUZ POSICIONADA", "Fonte de luz adicionada ao mapa. Exporte o config.js para torná-la permanente.");
+  }
+  function renderPhysics(page) {
+    const evidence = [...(page.elementos || []).map((item, index) => ({ item, id: item.id || `elemento-${index + 1}`, title: item.rotulo || item.id || "EVIDÊNCIA", text: item.conteudoTexto })),
+      ...(page.zonas || []).map((item, index) => ({ item, id: item.id || `zona-${index + 1}`, title: item.rotulo || item.id || "ZONA", text: item.acao?.texto }))];
+    const permittedEvidence = evidence.filter(({ item }) => isAllowedContent(item.permitidos, item.sessao));
+    const hiddenEvidence = permittedEvidence
+      .filter(({ item, id }) => item.oculto && !isSecretRevealed(page.id, id));
+    const redacted = hiddenEvidence.map(({ id, title, text, item }) => renderSecretContent(page.id, id, title, `<p>${escapeHtml(text || "Informação da evidência.")}</p>`, { dedicated: true, oculto: true, sessao: item.sessao })).join("");
+    const dedicatedControls = permittedEvidence.filter(({ item, id }) => !item.oculto || isSecretRevealed(page.id, id))
+      .map(({ item, id, title, text }) => renderDedicatedControl(page.id, id, title, `<p>${escapeHtml(text || "Informação da evidência.")}</p>`, { permitidos: item.permitidos, sessao: item.sessao })).join("");
+    return `${redacted}${dedicatedControls}<div class="physics-wrap"><canvas id="physics-canvas" width="${Number(page.largura) || 820}" height="${Number(page.altura) || 470}" aria-label="Mesa com objetos físicos interativos"></canvas><div class="physics-hint">SEGURE E ARRASTE AS EVIDÊNCIAS</div></div><p class="caption">FÍSICA DE CAMPO // ARRASTE OBJETOS PARA INVESTIGAR</p>`;
+  }
+  function bindPageInteractions(page) {
+    $$("[data-audio-player]", $("#page-content")).forEach(setupAudioPlayer);
+    $$("img", $("#page-content")).forEach(image => image.addEventListener("error", () => {
+      const message = config.CRIS_API_PROXY_URL
+        ? "IMAGEM INDISPONÍVEL // VERIFIQUE ALLOWLIST E LIMITE DO WORKER."
+        : "IMAGEM INDISPONÍVEL // VERIFIQUE O CAMINHO E O CORS DO SERVIDOR.";
+      image.alt = message;
+      image.title = message;
+    }, { once: true }));
+    $("#page-content").onclick = event => {
+      if (event.target.closest("[data-focus-exit]")) {
+        exitFocusedPage();
+        return;
+      }
+      if (event.target.closest("[data-add-interactive-point]") && canManageSecrets()) {
+        openHotspotDialog(null, page, null, -1, "pontosInterativos");
+        return;
+      }
+      const pointEditButton = event.target.closest("[data-edit-interactive-point]");
+      if (pointEditButton && canManageSecrets()) {
+        const index = Number(pointEditButton.dataset.editInteractivePoint);
+        const point = page.pontosInterativos?.[index];
+        if (point) openHotspotDialog(null, page, point, index, "pontosInterativos");
+        return;
+      }
+      const pointButton = event.target.closest("[data-interactive-point]");
+      if (pointButton) {
+        activateHotspot(page.pontosInterativos?.[Number(pointButton.dataset.interactivePoint)]);
+        return;
+      }
+      const sideButton = event.target.closest("[data-image-side]");
+      if (sideButton) {
+        session.imageSide = sideButton.dataset.imageSide;
+        renderPage(page);
+        return;
+      }
+      if (event.target.closest("#image-sides-edit") && canManageSecrets()) {
+        openImageSidesDialog(page);
+        return;
+      }
+      if (event.target.closest("#audio-manager") && canManageSecrets()) {
+        openAudioEditor(page);
+        return;
+      }
+      const audioEditButton = event.target.closest("[data-audio-edit]");
+      if (audioEditButton && canManageSecrets()) {
+        const index = Number(audioEditButton.dataset.audioEdit);
+        if (page.blocos?.[index]?.tipo === "log") openAudioEditor(page, page.blocos[index], index);
+        return;
+      }
+      const imageBlockButton = event.target.closest("[data-edit-image-block]");
+      if (imageBlockButton && canManageSecrets()) {
+        const block = (page.blocos || []).find((item, index) => (item.id || `bloco-${index + 1}`) === imageBlockButton.dataset.editImageBlock);
+        if (block) openImageEditDialog(page, block);
+        return;
+      }
+      const dedicatedButton = event.target.closest("[data-dedicated-source]");
+      if (dedicatedButton && canManageSecrets()) {
+        const source = dedicatedSources.get(dedicatedButton.dataset.dedicatedSource);
+        if (source) createDedicatedPage(source);
+        return;
+      }
+      const control = event.target.closest("[data-secret-page][data-secret-id]");
+      if (control && canManageSecrets()) toggleSecret(control.dataset.secretPage, control.dataset.secretId);
+    };
+    $$(".hotspot[data-hotspot]", $("#page-content")).forEach(button => button.addEventListener("click", event => {
+      event.stopPropagation();
+      const index = Number(button.dataset.hotspot);
+      const spot = page.hotspots[index];
+      if (canManageSecrets() && session.builder) openHotspotDialog({ x: Number(spot.x), y: Number(spot.y) }, page, spot, index);
+      else activateHotspot(spot);
+    }));
+    const builderButton = $("#builder-toggle");
+    if (builderButton) builderButton.onclick = () => {
+      session.builder = !session.builder;
+      renderPage(page);
+    };
+    const exportButton = $("#export-config");
+    if (exportButton) exportButton.onclick = exportConfig;
+    const imageEditButton = $("#image-edit");
+    if (imageEditButton) imageEditButton.onclick = () => openImageEditDialog(page);
+    const stage = $("#image-stage");
+    if (stage) {
+      stage.addEventListener("pointermove", event => {
+        if (!session.builder) return;
+        const rect = stage.getBoundingClientRect();
+        const marker = $("#image-coordinates");
+        marker.classList.remove("hidden");
+        marker.textContent = `X ${(100 * (event.clientX - rect.left) / rect.width).toFixed(1)}% // Y ${(100 * (event.clientY - rect.top) / rect.height).toFixed(1)}%`;
+      });
+      stage.addEventListener("click", event => {
+        if (event.target.closest(".hotspot")) return;
+        if (session.builder && canManageSecrets()) {
+          const rect = stage.getBoundingClientRect();
+          openHotspotDialog({ x: Number((100 * (event.clientX - rect.left) / rect.width).toFixed(2)), y: Number((100 * (event.clientY - rect.top) / rect.height).toFixed(2)) }, page);
+        } else openImageTranscriptDialog(page, session.imageSide);
+      });
+    }
+    const model = $("#model-viewer");
+    if (model) {
+      $$(".model-hotspot", $("#page-content")).forEach(button => button.addEventListener("click", event => {
+        event.stopPropagation();
+        const index = Number(button.dataset.hotspot);
+        const spot = page.hotspots[index];
+        if (canManageSecrets() && session.builder) openHotspotDialog({ position: spot.position, normal: spot.normal }, page, spot, index);
+        else activateHotspot(spot);
+      }));
+      model.addEventListener("click", event => {
+        if (!session.builder || event.target.closest(".model-hotspot")) return;
+        const point = model.positionAndNormalFromPoint(event.clientX, event.clientY);
+        if (point && canManageSecrets()) openHotspotDialog({ position: point.position.toString(), normal: point.normal.toString() }, page);
+      });
+      model.addEventListener("error", () => {
+        const detail = config.CRIS_API_PROXY_URL
+          ? "Não foi possível carregar o modelo. Verifique se o domínio está em ALLOWED_ASSET_HOSTS e se o arquivo respeita o limite do Worker."
+          : "Não foi possível carregar o modelo. Verifique a URL, a conexão e se o servidor libera acesso CORS ao arquivo GLB.";
+        showNotice("MODELO 3D INDISPONÍVEL", detail);
+      });
+    }
+    if (page.tipo === "fisica_interativa") setupPhysics(page);
+    if (page.tipo === "telefone_interativo") setupPhonePuzzle(page);
+    if (page.tipo === "mapa_3d") setupMap3D(page);
+  }
+  function activateHotspot(spot) {
+    if (!spot) return;
+    const action = spot.acao || {};
+    if (action.tipo === "pagina") requestPage(action.pagina);
+    else if (action.tipo === "status") {
+      if (action.agente && action.atributo && Number.isFinite(Number(action.valor))) updateAgent(action.agente, action.atributo, Number(action.valor));
+      beep(880);
+      if (action.texto) showNotice(spot.titulo || "SINAL DETECTADO", action.texto);
+    } else showNotice(spot.titulo || "EVIDÊNCIA", action.texto || spot.texto || "Não há mais informações registradas.");
+  }
+  function openHotspotDialog(coords, page, spot = null, index = -1, collection = "hotspots") {
+    pendingHotspot = { coords, page, spot, index, collection };
+    $("#hotspot-form").reset();
+    $("#hotspot-players").innerHTML = config.USUARIOS_PERMITIDOS.filter(user => user !== "Mestre").map(user => `<label class="inline-check"><input type="checkbox" value="${escapeHtml(user)}"> ${escapeHtml(user)}</label>`).join("");
+    $("#hotspot-page").innerHTML = `<option value="">SELECIONE UMA PISTA</option>${pages.filter(item => item.id !== page.id).map(item => `<option value="${escapeHtml(item.id)}">${escapeHtml(item.titulo)} // ${escapeHtml(item.tipo)}</option>`).join("")}`;
+    $("#hotspot-status-agent").innerHTML = agents.map(agent => `<option value="${escapeHtml(agent.id)}">${escapeHtml(agent.nome)}</option>`).join("");
+    const genericPoint = collection === "pontosInterativos";
+    $("#hotspot-eyebrow").textContent = genericPoint ? "MODO DEV // PONTO DE CLIQUE" : spot ? "CONSTRUTOR VISUAL // EDITAR PONTO" : "CONSTRUTOR VISUAL // NOVO PONTO";
+    $("#hotspot-heading").textContent = spot ? "EDITAR PONTO DE INVESTIGAÇÃO" : genericPoint ? "ADICIONAR PONTO DE CLIQUE" : "CONFIGURAR HOTSPOT";
+    $("#hotspot-save").textContent = spot ? "[ SALVAR ALTERAÇÕES ]" : "[ SALVAR PONTO ]";
+    $("#hotspot-form-message").textContent = "";
+    if (spot) {
+      $("#hotspot-title").value = spot.titulo || "";
+      $("#hotspot-hidden").checked = Boolean(spot.oculto);
+      $("#hotspot-marker-hidden").checked = Boolean(spot.marcadorOculto);
+      $$("#hotspot-players input").forEach(input => { input.checked = (spot.permitidos || []).includes(input.value); });
+      $("#hotspot-action").value = spot.acao?.tipo || "mensagem";
+      $("#hotspot-message").value = spot.acao?.texto || "";
+      if (spot.acao?.pagina) $("#hotspot-page").value = spot.acao.pagina;
+      if (spot.acao?.agente) $("#hotspot-status-agent").value = spot.acao.agente;
+      if (spot.acao?.atributo) $("#hotspot-status-stat").value = spot.acao.atributo;
+      if (spot.acao?.valor !== undefined) $("#hotspot-status-value").value = spot.acao.valor;
+    }
+    $("#hotspot-action").dispatchEvent(new Event("change"));
+    $("#hotspot-dialog").showModal();
+  }
+  function syncHotspotFields() {
+    const action = $("#hotspot-action").value;
+    $("#hotspot-message-fields").classList.toggle("hidden", action !== "mensagem");
+    $("#hotspot-page-fields").classList.toggle("hidden", action !== "pagina");
+    $("#hotspot-status-fields").classList.toggle("hidden", action !== "status");
+    $("#hotspot-page").required = action === "pagina";
+  }
+  function saveHotspot(event) {
+    event.preventDefault();
+    if (!pendingHotspot) return;
+    const { coords, page, spot: previous, index, collection = "hotspots" } = pendingHotspot;
+    const title = $("#hotspot-title").value.trim();
+    const actionType = $("#hotspot-action").value;
+    if (actionType === "pagina" && !pages.some(item => item.id === $("#hotspot-page").value && item.id !== page.id)) {
+      $("#hotspot-form-message").textContent = "SELECIONE OUTRA PISTA COMO DESTINO.";
+      return;
+    }
+    const oculto = $("#hotspot-hidden").checked;
+    const marcadorOculto = $("#hotspot-marker-hidden").checked;
+    const permitidos = $$("#hotspot-players input:checked").map(input => input.value);
+    const spot = {
+      ...(previous || {}),
+      id: previous?.id || `${collection === "hotspots" ? "hotspot" : "ponto"}-${Date.now()}`,
+      ...(coords || {}),
+      ...(collection === "hotspots" && (page.tipo === "mapa_interativo" || page.tipo === "imagem_clicavel") ? { lado: previous?.lado || session.imageSide } : {}),
+      titulo: title, oculto, marcadorOculto,
+      ...(permitidos.length ? { permitidos } : {})
+    };
+    if (!permitidos.length) delete spot.permitidos;
+    if (actionType === "mensagem") spot.acao = { tipo: "mensagem", texto: $("#hotspot-message").value.trim() };
+    if (actionType === "pagina") spot.acao = { tipo: "pagina", pagina: $("#hotspot-page").value };
+    if (actionType === "status") {
+      const value = $("#hotspot-status-value").value;
+      spot.acao = { tipo: "status", agente: $("#hotspot-status-agent").value, atributo: $("#hotspot-status-stat").value, ...(value === "" ? {} : { valor: Number(value) }), texto: value === "" ? "Sinal de investigação detectado." : "" };
+    }
+    page[collection] ||= [];
+    if (previous && index >= 0) page[collection][index] = spot;
+    else page[collection].push(spot);
+    $("#hotspot-dialog").close();
+    pendingHotspot = null;
+    renderPage(page);
+    showNotice(previous ? "PONTO ATUALIZADO" : "PONTO REGISTRADO", "Ponto de investigação salvo nesta sessão. Exporte o config.js para torná-lo permanente.");
+  }
+  function openImageEditDialog(page, block = null) {
+    pendingImagePage = { page, block };
+    $("#image-edit-source").value = block ? block.src || "" : page.imagem || page.src || "";
+    $("#image-edit-alt").value = block ? block.alt || "" : page.alt || "";
+    $("#image-edit-dialog").showModal();
+  }
+  function saveImageEdit(event) {
+    event.preventDefault();
+    if (!pendingImagePage) return;
+    const source = $("#image-edit-source").value.trim();
+    if (!source) return;
+    const { page, block } = pendingImagePage;
+    if (block) {
+      block.src = source;
+      block.alt = $("#image-edit-alt").value.trim();
+    } else {
+      const property = Object.prototype.hasOwnProperty.call(page, "imagem") ? "imagem" : "src";
+      page[property] = source;
+      page.alt = $("#image-edit-alt").value.trim();
+    }
+    $("#image-edit-dialog").close();
+    const updatedPage = page;
+    pendingImagePage = null;
+    renderPage(updatedPage);
+    showNotice("IMAGEM ATUALIZADA", "A imagem foi substituída nesta sessão. Exporte o config.js para salvar a alteração.");
+  }
+  function openAudioEditor(page, block = null, index = -1) {
+    pendingAudioEdit = { page, block, index };
+    $("#audio-edit-form").reset();
+    $("#audio-edit-heading").textContent = block ? "EDITAR ÁUDIO" : "ADICIONAR ÁUDIO";
+    $("#audio-edit-title").value = block?.titulo || "";
+    $("#audio-edit-source").value = block?.src || "";
+    $("#audio-edit-source").required = !block;
+    $("#audio-edit-duration").value = block?.duracao || "";
+    $("#audio-edit-session").value = block?.sessao || "";
+    $("#audio-edit-transcript").value = block?.texto || "";
+    $("#audio-edit-hidden").checked = Boolean(block?.oculto);
+    $("#audio-edit-players").innerHTML = config.USUARIOS_PERMITIDOS.filter(user => user !== "Mestre")
+      .map(user => `<label class="inline-check"><input type="checkbox" value="${escapeHtml(user)}" ${(block?.permitidos || []).includes(user) ? "checked" : ""}> ${escapeHtml(user)}</label>`).join("");
+    $("#audio-edit-message").textContent = "";
+    $("#audio-edit-dialog").showModal();
+  }
+  function saveAudioEdit(event) {
+    event.preventDefault();
+    if (!pendingAudioEdit) return;
+    const source = $("#audio-edit-source").value.trim();
+    const title = $("#audio-edit-title").value.trim();
+    if (!title) {
+      $("#audio-edit-message").textContent = "INFORME UM TÍTULO PARA O ÁUDIO.";
+      return;
+    }
+    if (!source && pendingAudioEdit.index < 0) {
+      $("#audio-edit-message").textContent = "INFORME O CAMINHO OU A URL DO ARQUIVO DE ÁUDIO.";
+      return;
+    }
+    if (source && !isValidAudioSource(source)) {
+      $("#audio-edit-message").textContent = "Use uma URL HTTPS ou caminho relativo para um arquivo de áudio.";
+      return;
+    }
+    const { page, block, index } = pendingAudioEdit;
+    const permitidos = $$("#audio-edit-players input:checked").map(input => input.value);
+    const nextBlock = {
+      ...(block || {}),
+      id: block?.id || `audio-${Date.now()}`,
+      tipo: "log",
+      titulo: title,
+      src: source,
+      duracao: $("#audio-edit-duration").value.trim(),
+      sessao: $("#audio-edit-session").value.trim(),
+      texto: $("#audio-edit-transcript").value,
+      oculto: $("#audio-edit-hidden").checked
+    };
+    if (permitidos.length) nextBlock.permitidos = permitidos;
+    else delete nextBlock.permitidos;
+    page.blocos ||= [];
+    if (index >= 0) page.blocos[index] = nextBlock;
+    else page.blocos.push(nextBlock);
+    $("#audio-edit-dialog").close();
+    pendingAudioEdit = null;
+    renderPage(page);
+    showNotice(block ? "ÁUDIO ATUALIZADO" : "ÁUDIO ADICIONADO", "O bloco foi salvo nesta sessão. Exporte config.js para tornar a alteração permanente.");
+  }
+  function isValidAudioSource(source) {
+    if (/^[a-z][a-z0-9+.-]*:/i.test(source)) {
+      try { return new URL(source).protocol === "https:"; }
+      catch { return false; }
+    }
+    try {
+      const resolved = new URL(source, window.location.href);
+      return ["https:", "http:", "file:"].includes(resolved.protocol);
+    } catch {
+      return false;
+    }
+  }
+  function openImageSidesDialog(page) {
+    $("#image-front-source").value = Object.prototype.hasOwnProperty.call(page, "imagemFrente") ? page.imagemFrente || "" : page.imagem || page.src || "";
+    $("#image-front-alt").value = page.altFrente || page.alt || "";
+    $("#image-front-transcript").value = page.transcricaoFrente ?? page.transcricao ?? "";
+    $("#image-back-source").value = page.imagemVerso || "";
+    $("#image-back-alt").value = page.altVerso || "";
+    $("#image-back-transcript").value = page.transcricaoVerso || "";
+    $("#image-sides-message").textContent = "";
+    pendingImagePage = { page, sides: true };
+    $("#image-sides-dialog").showModal();
+  }
+  function saveImageSides(event) {
+    event.preventDefault();
+    if (!pendingImagePage?.sides) return;
+    const { page } = pendingImagePage;
+    page.imagemFrente = $("#image-front-source").value.trim();
+    page.altFrente = $("#image-front-alt").value.trim();
+    page.transcricaoFrente = $("#image-front-transcript").value;
+    page.imagemVerso = $("#image-back-source").value.trim();
+    page.altVerso = $("#image-back-alt").value.trim();
+    page.transcricaoVerso = $("#image-back-transcript").value;
+    $("#image-sides-dialog").close();
+    pendingImagePage = null;
+    renderPage(page);
+    showNotice("FRENTE E VERSO ATUALIZADOS", "Imagens e transcrições salvas nesta sessão. Exporte config.js para torná-las permanentes.");
+  }
+  function openImageTranscriptDialog(page, side) {
+    const transcript = side === "frente" ? page.transcricaoFrente ?? page.transcricao ?? "" : page.transcricaoVerso || "";
+    pendingImagePage = { page, side, transcript: true };
+    $("#image-transcript-title").textContent = side === "frente" ? "TRANSCRIÇÃO // FRENTE" : "TRANSCRIÇÃO // VERSO";
+    $("#image-transcript-readable").textContent = transcript || "Nenhuma transcrição disponível.";
+    $("#image-transcript-editor").value = transcript;
+    $("#image-transcript-readable").classList.toggle("hidden", canManageSecrets());
+    $("#image-transcript-editor").classList.toggle("hidden", !canManageSecrets());
+    $("#image-transcript-save").classList.toggle("hidden", !canManageSecrets());
+    $("#image-transcript-message").textContent = "";
+    $("#image-transcript-dialog").showModal();
+  }
+  function saveImageTranscript(event) {
+    event.preventDefault();
+    if (!pendingImagePage?.transcript || !canManageSecrets()) return;
+    const { page, side } = pendingImagePage;
+    page[side === "frente" ? "transcricaoFrente" : "transcricaoVerso"] = $("#image-transcript-editor").value;
+    $("#image-transcript-readable").textContent = $("#image-transcript-editor").value || "Nenhuma transcrição disponível.";
+    $("#image-transcript-message").textContent = "TRANSCRIÇÃO SALVA NESTA SESSÃO. EXPORTE CONFIG.JS PARA PERSISTIR.";
+  }
+  async function exportConfig() {
+    const output = `window.CRIS_CONFIG = ${JSON.stringify(config, null, 2)};`;
+    try {
+      await navigator.clipboard.writeText(output);
+      showNotice("CONFIGURAÇÃO COPIADA", "Configuração completa copiada para a área de transferência.");
+    } catch (error) {
+      const field = document.createElement("textarea");
+      field.value = output;
+      document.body.append(field);
+      field.select();
+      const copied = document.execCommand("copy");
+      field.remove();
+      if (!copied) throw new Error("Não foi possível copiar. Verifique a permissão de área de transferência.", { cause: error });
+      showNotice("CONFIGURAÇÃO COPIADA", "Configuração completa copiada para a área de transferência.");
+    }
+  }
+
+  function setupPhysics(page) {
+    const canvas = $("#physics-canvas");
+    const context = canvas.getContext("2d");
+    const worldWidth = canvas.width;
+    const worldHeight = canvas.height;
+    const objects = (page.elementos || []).filter((item, index) => isAllowedContent(item.permitidos, item.sessao) && (!item.oculto || isSecretRevealed(page.id, item.id || `elemento-${index + 1}`))).map(item => ({ ...item, vx: 0, vy: 0, x: Number(item.x), y: Number(item.y) }));
+    const Matter = window.Matter;
+    const matterEngine = Matter ? Matter.Engine.create() : null;
+    let grabbed = null;
+    let lastPointer = null;
+    let dragDistance = 0;
+    const triggered = new Set();
+    const zones = (page.zonas || []).filter((item, index) => isAllowedContent(item.permitidos, item.sessao) && (!item.oculto || isSecretRevealed(page.id, item.id || `zona-${index + 1}`)));
+    if (matterEngine) {
+      const { Bodies, Composite } = Matter;
+      objects.forEach(item => {
+        item.body = item.tipo === "circulo"
+          ? Bodies.circle(item.x, item.y, Number(item.raio) || 24, { label: item.id, restitution: 0.45, friction: 0.16 })
+          : Bodies.rectangle(item.x, item.y, Number(item.largura) || 60, Number(item.altura) || 32, { label: item.id, restitution: 0.35, friction: 0.18 });
+      });
+      const walls = [
+        Bodies.rectangle(worldWidth / 2, worldHeight + 20, worldWidth, 40, { isStatic: true }),
+        Bodies.rectangle(worldWidth / 2, -20, worldWidth, 40, { isStatic: true }),
+        Bodies.rectangle(-20, worldHeight / 2, 40, worldHeight, { isStatic: true }),
+        Bodies.rectangle(worldWidth + 20, worldHeight / 2, 40, worldHeight, { isStatic: true })
+      ];
+      zones.forEach(zone => {
+        zone.body = Bodies.rectangle(zone.x + zone.largura / 2, zone.y + zone.altura / 2, zone.largura, zone.altura, {
+          isStatic: true, isSensor: true, label: zone.id
+        });
+      });
+      matterEngine.gravity.y = 1;
+      Composite.add(matterEngine.world, [...walls, ...objects.map(item => item.body), ...zones.map(zone => zone.body)]);
+    }
+    function draw() {
+      if (matterEngine) {
+        Matter.Engine.update(matterEngine, 1000 / 60);
+        objects.forEach(item => {
+          item.x = item.body.position.x;
+          item.y = item.body.position.y;
+          item.angle = item.body.angle;
+        });
+      }
+      context.clearRect(0, 0, worldWidth, worldHeight);
+      context.fillStyle = "#101716";
+      context.fillRect(0, 0, worldWidth, worldHeight);
+      context.strokeStyle = "rgba(109, 138, 119, .11)";
+      context.lineWidth = 1;
+      for (let x = 20; x < worldWidth; x += 32) for (let y = 16; y < worldHeight; y += 32) {
+        context.beginPath(); context.arc(x, y, 1, 0, Math.PI * 2); context.stroke();
+      }
+      zones.forEach(zone => {
+        context.save();
+        context.setLineDash([6, 6]);
+        context.strokeStyle = "rgba(190, 87, 67, .7)";
+        context.fillStyle = "rgba(190, 87, 67, .08)";
+        context.fillRect(zone.x, zone.y, zone.largura, zone.altura);
+        context.strokeRect(zone.x, zone.y, zone.largura, zone.altura);
+        context.fillStyle = "#c87968";
+        context.font = "11px IBM Plex Mono, monospace";
+        context.fillText(zone.rotulo || zone.id, zone.x, zone.y - 8);
+        context.restore();
+      });
+      objects.forEach(item => {
+        context.save();
+        context.translate(item.x, item.y);
+        context.rotate(item.angle || 0);
+        context.fillStyle = item.cor || "#b3a27c";
+        context.strokeStyle = grabbed === item ? "#d7c88c" : "#59665a";
+        context.lineWidth = 2;
+        if (item.tipo === "circulo") {
+          context.beginPath(); context.arc(0, 0, Number(item.raio) || 24, 0, Math.PI * 2); context.fill(); context.stroke();
+        } else {
+          context.fillRect(-(item.largura || 60) / 2, -(item.altura || 32) / 2, item.largura || 60, item.altura || 32);
+          context.strokeRect(-(item.largura || 60) / 2, -(item.altura || 32) / 2, item.largura || 60, item.altura || 32);
+        }
+        context.fillStyle = item.tipo === "retangulo" && item.cor === "#d4c8a4" ? "#24251d" : "#121613";
+        context.font = "600 10px IBM Plex Mono, monospace";
+        context.textAlign = "center"; context.textBaseline = "middle";
+        context.fillText(item.rotulo || item.id, 0, 0);
+        context.restore();
+      });
+      objects.forEach(item => {
+        if (matterEngine) {
+          zones.forEach(zone => {
+            if (triggered.has(`${item.id}:${zone.id}`) || !Matter.Collision.collides(item.body, zone.body)) return;
+            firePhysicsTrigger(item, zone);
+          });
+        } else {
+          if (item !== grabbed) {
+            item.vy += 0.12;
+            item.x += item.vx; item.y += item.vy;
+            item.vx *= 0.985; item.vy *= 0.985;
+            const radius = item.tipo === "circulo" ? item.raio : Math.max(item.largura, item.altura) / 2;
+            if (item.x < radius || item.x > worldWidth - radius) item.vx *= -0.55;
+            if (item.y > worldHeight - radius) { item.y = worldHeight - radius; item.vy *= -0.45; }
+            if (item.y < radius) { item.y = radius; item.vy *= -0.45; }
+            item.x = Math.max(radius, Math.min(worldWidth - radius, item.x));
+            item.vx = Math.max(-12, Math.min(12, item.vx));
+            item.vy = Math.max(-12, Math.min(12, item.vy));
+          }
+          for (let otherIndex = objects.indexOf(item) + 1; otherIndex < objects.length; otherIndex += 1) {
+            const other = objects[otherIndex];
+            const dx = other.x - item.x, dy = other.y - item.y;
+            const distance = Math.hypot(dx, dy) || 0.001;
+            const radiusA = item.tipo === "circulo" ? Number(item.raio) || 24 : Math.hypot(item.largura || 60, item.altura || 32) / 2;
+            const radiusB = other.tipo === "circulo" ? Number(other.raio) || 24 : Math.hypot(other.largura || 60, other.altura || 32) / 2;
+            const overlap = radiusA + radiusB - distance;
+            if (overlap <= 0) continue;
+            const nx = dx / distance, ny = dy / distance;
+            const movableA = item === grabbed ? 0 : 1, movableB = other === grabbed ? 0 : 1;
+            const movableTotal = movableA + movableB;
+            if (!movableTotal) continue;
+            item.x -= nx * overlap * movableA / movableTotal;
+            item.y -= ny * overlap * movableA / movableTotal;
+            other.x += nx * overlap * movableB / movableTotal;
+            other.y += ny * overlap * movableB / movableTotal;
+            const relativeVelocity = (other.vx - item.vx) * nx + (other.vy - item.vy) * ny;
+            if (relativeVelocity < 0) {
+              const impulse = relativeVelocity * 0.65;
+              item.vx += impulse * nx * movableA / movableTotal;
+              item.vy += impulse * ny * movableA / movableTotal;
+              other.vx -= impulse * nx * movableB / movableTotal;
+              other.vy -= impulse * ny * movableB / movableTotal;
+            }
+          }
+        }
+        zones.forEach(zone => {
+          if (matterEngine || triggered.has(`${item.id}:${zone.id}`)) return;
+          const inside = item.x > zone.x && item.x < zone.x + zone.largura && item.y > zone.y && item.y < zone.y + zone.altura;
+          if (inside) firePhysicsTrigger(item, zone);
+        });
+      });
+      physicsFrame = requestAnimationFrame(draw);
+    }
+    function firePhysicsTrigger(item, zone) {
+      if (zone.aceita !== item.id && zone.id !== item.acaoAoEncostar) return;
+      triggered.add(`${item.id}:${zone.id}`);
+      const destination = pages.find(candidate => candidate.id === item.acaoAoEncostar);
+      if (destination) {
+        session.unlocked.add(destination.id);
+        renderNavigation();
+        showNotice("PUZZLE RESOLVIDO", `Mecanismo acionado. Abrindo pista: ${destination.titulo}.`);
+        setTimeout(() => requestPage(destination.id), 450);
+      } else {
+        activateHotspot({ titulo: zone.rotulo || "MECANISMO ATIVADO", acao: zone.acao || { tipo: "mensagem", texto: "O mecanismo foi acionado." } });
+      }
+    }
+    function canvasPoint(event) {
+      const rect = canvas.getBoundingClientRect();
+      return { x: (event.clientX - rect.left) * worldWidth / rect.width, y: (event.clientY - rect.top) * worldHeight / rect.height };
+    }
+    canvas.onpointerdown = event => {
+      const point = canvasPoint(event);
+      grabbed = [...objects].reverse().find(item => {
+        if (matterEngine) return Matter.Query.point([item.body], point).length > 0;
+        const dx = point.x - item.x, dy = point.y - item.y;
+        return item.tipo === "circulo" ? dx * dx + dy * dy <= item.raio * item.raio : Math.abs(dx) <= item.largura / 2 && Math.abs(dy) <= item.altura / 2;
+      });
+      if (grabbed) { canvas.setPointerCapture(event.pointerId); lastPointer = point; grabbed.vx = grabbed.vy = 0; }
+      if (grabbed) dragDistance = 0;
+    };
+    canvas.onpointermove = event => {
+      if (!grabbed) return;
+      const point = canvasPoint(event);
+      dragDistance += Math.hypot(point.x - lastPointer.x, point.y - lastPointer.y);
+      grabbed.vx = point.x - lastPointer.x; grabbed.vy = point.y - lastPointer.y;
+      if (matterEngine) Matter.Body.setPosition(grabbed.body, point);
+      else { grabbed.x = point.x; grabbed.y = point.y; }
+      lastPointer = point;
+    };
+    canvas.onpointerup = () => {
+      if (grabbed && dragDistance < 6 && grabbed.conteudoTexto) showNotice(grabbed.rotulo || "EVIDÊNCIA", grabbed.conteudoTexto);
+      if (grabbed && matterEngine) Matter.Body.setVelocity(grabbed.body, { x: grabbed.vx, y: grabbed.vy });
+      grabbed = null; lastPointer = null;
+    };
+    draw();
+  }
+
+  function renderAgents() {
+    const list = $("#agent-list");
+    if (!list) return;
+    list.innerHTML = agents.map(agent => {
+      const fields = ["pv", "pe", "san"];
+      const stats = fields.map(key => {
+        const max = Number(agent[`${key}Max`]) || 1;
+        const value = Math.max(0, Math.min(max, Number(agent[key]) || 0));
+        return `<div class="stat-row"><span>${key.toUpperCase()}</span><div class="meter"><i class="${key}" style="width:${100 * value / max}%"></i></div><b>${value}<small>/${max}</small></b></div>`;
+      }).join("");
+      const conditions = (agent.condicoes || []).map(condition => `<span class="condition">${escapeHtml(condition)}</span>`).join("") || '<span class="condition stable">ESTÁVEL</span>';
+      const inventory = Array.isArray(agent.inventario) ? agent.inventario : [];
+      const inventoryRows = inventory.length
+        ? inventory.map(item => `<li><span>${escapeHtml(item.nome)}</span><b>×${Math.max(1, Number(item.quantidade) || 1)}</b></li>`).join("")
+        : '<li class="empty-inventory">NENHUM ITEM REGISTRADO</li>';
+      const inventoryContent = `<div class="inventory-weight">PESO <b>${Number(agent.pesoAtual) || 0}</b> / ${Number(agent.pesoMax) || 0}</div><ul>${inventoryRows}</ul>`;
+      const inventoryView = agent.inventarioOculto
+        ? renderSecretContent(`agente-${agent.id}`, "inventario", `INVENTÁRIO // ${agent.nome}`, inventoryContent)
+        : inventoryContent;
+      const importedSheet = agent.fichaCris && typeof agent.fichaCris === "object" ? agent.fichaCris : null;
+      const sheetRows = importedSheet ? [
+        ["JOGADOR", importedSheet.jogador],
+        ["ORIGEM / CLASSE", [importedSheet.origem, importedSheet.classe].filter(Boolean).join(" / ")],
+        ["NEX", `${Number(importedSheet.nex) || 0}%`],
+        ["DEFESA / ESQUIVA / BLOQUEIO", `${importedSheet.defesa} / ${importedSheet.esquiva} / ${importedSheet.bloqueio}`],
+        ["ATRIBUTOS", Object.entries(importedSheet.atributos || {}).map(([name, value]) => `${name}: ${value}`).join(" · ")],
+        ["PERÍCIAS", (importedSheet.pericias || []).map(item => `${item.nome} +${item.bonus}`).join(" · ")],
+        ["ATAQUES", (importedSheet.ataques || []).map(item => item.nome).join(" · ")],
+        ["HABILIDADES", (importedSheet.habilidades || []).map(item => item.nome).join(" · ")],
+        ["RITUAIS", (importedSheet.rituais || []).map(item => item.nome).join(" · ")],
+        ["MOVIMENTO / PE POR TURNO", `${importedSheet.movimento} / ${importedSheet.pePorTurno}`]
+      ].filter(([, value]) => value !== undefined && value !== "") : [];
+      const importedSheetUrl = importedSheet ? normalizePublicUrl(importedSheet.url) : "";
+      const importedSheetView = importedSheet
+        ? `<dl class="imported-sheet">${sheetRows.map(([label, value]) => `<div><dt>${escapeHtml(label)}</dt><dd>${escapeHtml(String(value))}</dd></div>`).join("")}${importedSheetUrl ? `<a class="sheet-link" href="${escapeHtml(importedSheetUrl)}" target="_blank" rel="noopener noreferrer">FONTE PÚBLICA C.R.I.S. ↗</a>` : ""}</dl>`
+        : "";
+      const sheetUrl = normalizePublicUrl(agent.fichaUrl);
+      const sheetLink = sheetUrl ? `<a class="sheet-link" href="${escapeHtml(sheetUrl)}" target="_blank" rel="noopener noreferrer">ABRIR FICHA C.R.I.S. ↗</a>` : "";
+      const editor = session.master && session.dev ? `<div class="agent-editor">${fields.map(key => `<label>${key.toUpperCase()}<input type="number" min="0" max="${Number(agent[`${key}Max`]) || 999}" value="${Number(agent[key]) || 0}" data-agent="${escapeHtml(agent.id)}" data-stat="${key}"></label>`).join("")}<label class="condition-input">CONDIÇÕES<input type="text" data-conditions="${escapeHtml(agent.id)}" value="${escapeHtml((agent.condicoes || []).join(", "))}" placeholder="Separadas por vírgula"></label><label class="condition-input">ITENS (NOME xQUANTIDADE)<input type="text" data-inventory="${escapeHtml(agent.id)}" value="${escapeHtml(inventory.map(item => `${item.nome} x${item.quantidade || 1}`).join(", "))}" placeholder="Pistola x1, Kit de Medicina x1"></label><label>PESO ATUAL<input type="number" min="0" step="0.1" data-weight="${escapeHtml(agent.id)}" value="${Number(agent.pesoAtual) || 0}"></label><label class="condition-input">LINK PÚBLICO DA FICHA C.R.I.S.<input type="url" data-sheet-url="${escapeHtml(agent.id)}" value="${escapeHtml(agent.fichaUrl || "")}" placeholder="https://..."></label></div>` : "";
+      return `<article class="agent-card" data-agent-card="${escapeHtml(agent.id)}"><div class="agent-name"><i></i>${escapeHtml(agent.nome)}</div>${sheetLink}<div class="agent-tabs"><button type="button" class="active" data-agent-view="status">STATUS</button><button type="button" data-agent-view="inventory">INVENTÁRIO</button>${importedSheet ? '<button type="button" data-agent-view="sheet">FICHA</button>' : ""}</div><div class="agent-status-view" data-agent-content="status">${stats}<div class="conditions">${conditions}</div></div><div class="agent-inventory-view hidden" data-agent-content="inventory">${inventoryView}</div>${importedSheet ? `<div class="agent-sheet-view hidden" data-agent-content="sheet">${importedSheetView}</div>` : ""}${editor}</article>`;
+    }).join("");
+    list.onclick = event => {
+      const secretControl = event.target.closest("[data-secret-page][data-secret-id]");
+      if (secretControl && canManageSecrets()) {
+        toggleSecret(secretControl.dataset.secretPage, secretControl.dataset.secretId);
+        return;
+      }
+      const button = event.target.closest("[data-agent-view]");
+      if (!button) return;
+      const card = button.closest("[data-agent-card]");
+      card.querySelectorAll("[data-agent-content]").forEach(view => view.classList.toggle("hidden", view.dataset.agentContent !== button.dataset.agentView));
+      card.querySelectorAll("[data-agent-view]").forEach(tab => tab.classList.toggle("active", tab === button));
+    };
+    list.onchange = event => {
+      const target = event.target;
+      if (target.dataset.agent && target.dataset.stat) updateAgent(target.dataset.agent, target.dataset.stat, Number(target.value));
+      if (target.dataset.conditions) {
+        const agent = agents.find(item => item.id === target.dataset.conditions);
+        agent.condicoes = target.value.split(",").map(value => value.trim()).filter(Boolean);
+        statusService.save(agents);
+      }
+      if (target.dataset.inventory) {
+        const agent = agents.find(item => item.id === target.dataset.inventory);
+        const original = agent.inventario || [];
+        const knownItems = new Set([
+          ...(window.CRISItensOficiais?.ITENS || []).map(item => item.nome),
+          ...original.map(item => item.nome)
+        ].map(name => name.toLocaleLowerCase("pt-BR")));
+        agent.inventario = target.value.split(",").map(entry => {
+          const match = entry.trim().match(/^(.*?)(?:\s+x(\d+))?$/i);
+          const name = (match && match[1] || "").trim();
+          if (!name) return null;
+          if (!knownItems.has(name.toLocaleLowerCase("pt-BR"))) throw new Error(`Item fora do catálogo: ${name}.`);
+          const previous = original.find(item => item.nome.toLocaleLowerCase("pt-BR") === name.toLocaleLowerCase("pt-BR"));
+          return { nome: name, quantidade: Number(match[2]) || 1, peso: previous ? Number(previous.peso) || 0 : 0 };
+        }).filter(Boolean);
+        statusService.save(agents);
+      }
+      if (target.dataset.weight) {
+        const agent = agents.find(item => item.id === target.dataset.weight);
+        const weight = Number(target.value);
+        if (Number.isFinite(weight) && weight >= 0) {
+          agent.pesoAtual = weight;
+          statusService.save(agents);
+        }
+      }
+      if (target.dataset.sheetUrl) {
+        const agent = agents.find(item => item.id === target.dataset.sheetUrl);
+        const value = target.value.trim();
+        const normalized = normalizePublicUrl(value);
+        if (value && !normalized) {
+          target.setCustomValidity("Informe um endereço público HTTP ou HTTPS.");
+          target.reportValidity();
+          return;
+        }
+        target.setCustomValidity("");
+        agent.fichaUrl = normalized;
+        statusService.save(agents);
+      }
+    };
+  }
+  function updateAgent(id, stat, value) {
+    const agent = agents.find(item => item.id === id);
+    if (!agent || !["pv", "pe", "san"].includes(stat) || !Number.isFinite(value)) return;
+    agent[stat] = Math.max(0, Math.min(Number(agent[`${stat}Max`]) || 999, value));
+    statusService.save(agents);
+  }
+  function validateAndImport(payload) {
+    if (!payload || !Array.isArray(payload.agentes)) throw new Error('O JSON deve conter uma lista "agentes".');
+    const next = agents.map(agent => ({ ...agent, condicoes: [...(agent.condicoes || [])] }));
+    for (const update of payload.agentes) {
+      const agent = next.find(item => item.id === update.id || item.nome === update.nome);
+      if (!agent) throw new Error(`Agente não encontrado: ${update.id || update.nome || "(sem identificador)"}.`);
+      for (const stat of ["pv", "pe", "san"]) {
+        if (Object.prototype.hasOwnProperty.call(update, stat)) {
+          const value = Number(update[stat]);
+          if (!Number.isFinite(value) || value < 0 || value > (Number(agent[`${stat}Max`]) || 999)) throw new Error(`Valor inválido para ${agent.nome} / ${stat.toUpperCase()}.`);
+          agent[stat] = value;
+        }
+      }
+      if (Object.prototype.hasOwnProperty.call(update, "condicoes")) {
+        if (!Array.isArray(update.condicoes) || !update.condicoes.every(item => typeof item === "string")) throw new Error(`Condições inválidas para ${agent.nome}.`);
+        agent.condicoes = update.condicoes;
+      }
+      if (Object.prototype.hasOwnProperty.call(update, "inventario")) {
+        const catalog = new Set((window.CRISItensOficiais?.ITENS || []).map(item => item.nome.toLocaleLowerCase("pt-BR")));
+        if (!Array.isArray(update.inventario) || !update.inventario.every(item => item && typeof item.nome === "string" && Number.isFinite(Number(item.quantidade)) && Number(item.quantidade) > 0 && catalog.has(item.nome.toLocaleLowerCase("pt-BR")))) {
+          throw new Error(`Inventário inválido ou com item fora do catálogo para ${agent.nome}.`);
+        }
+        agent.inventario = update.inventario.map(item => ({ nome: item.nome, quantidade: Number(item.quantidade), peso: Math.max(0, Number(item.peso) || 0) }));
+      }
+      if (Object.prototype.hasOwnProperty.call(update, "pesoAtual")) {
+        const weight = Number(update.pesoAtual);
+        if (!Number.isFinite(weight) || weight < 0) throw new Error(`Peso carregado inválido para ${agent.nome}.`);
+        agent.pesoAtual = weight;
+      }
+      if (Object.prototype.hasOwnProperty.call(update, "fichaUrl")) {
+        const value = String(update.fichaUrl || "").trim();
+        const url = normalizePublicUrl(value);
+        if (value && !url) throw new Error(`Link público inválido para ${agent.nome}; use HTTP ou HTTPS.`);
+        agent.fichaUrl = url;
+      }
+    }
+    statusService.save(next);
+  }
+
+  function renderCrisImportTargets(profile = null) {
+    const select = $("#cris-import-target");
+    if (!select) return;
+    const importedAgent = profile && agents.find(agent => agent.fichaCris?.id === profile.id || agent.fichaUrl === profile.url);
+    const addOption = profile && !importedAgent
+      ? `<option value="__new__">+ ADICIONAR NOVO // ${escapeHtml(profile.nome)}</option>`
+      : "";
+    select.innerHTML = `<option value="">SELECIONE UM DESTINO</option>${addOption}${agents.map(agent => `<option value="${escapeHtml(agent.id)}">${escapeHtml(importedAgent?.id === agent.id ? `ATUALIZAR // ${agent.nome}` : agent.nome)}</option>`).join("")}`;
+    select.value = importedAgent ? importedAgent.id : profile ? "__new__" : "";
+  }
+
+  function renderCrisProfilePreview(profile) {
+    const preview = $("#cris-profile-preview");
+    const inventory = profile.inventario.length ? profile.inventario.map(item => `${item.nome} ×${item.quantidade}`).join(", ") : "Nenhum item listado";
+    const rows = [
+      ["PERSONAGEM", profile.nome],
+      ["JOGADOR", profile.jogador || "Não informado"],
+      ["ORIGEM / CLASSE", [profile.origem, profile.classe].filter(Boolean).join(" / ") || "Não informado"],
+      ["NEX", `${profile.nex}%`],
+      ["PV / PE / SAN", `${profile.pvAtual}/${profile.pvMax} · ${profile.peAtual}/${profile.peMax} · ${profile.sanAtual}/${profile.sanMax}`],
+      ["DEFESA", profile.defesa],
+      ["PERÍCIAS", profile.pericias.length],
+      ["ATAQUES / HABILIDADES / RITUAIS", `${profile.ataques.length} / ${profile.habilidades.length} / ${profile.rituais.length}`],
+      ["INVENTÁRIO", inventory]
+    ];
+    preview.innerHTML = `<strong>PRÉVIA DA FICHA PÚBLICA</strong><dl>${rows.map(([label, value]) => `<div><dt>${escapeHtml(label)}</dt><dd>${escapeHtml(String(value))}</dd></div>`).join("")}</dl>`;
+    preview.classList.remove("hidden");
+  }
+
+  async function readCrisPublicProfile() {
+    const message = $("#cris-profile-message");
+    const url = $("#cris-profile-url").value.trim();
+    message.textContent = "";
+    $("#cris-profile-preview").classList.add("hidden");
+    $("#cris-profile-apply").classList.add("hidden");
+    pendingCrisProfile = null;
+    try {
+      if (!session.master) throw new Error("Somente o Mestre pode importar fichas públicas.");
+      if (!url) throw new Error("Informe o link público da ficha.");
+      const profile = await window.CRISImport.fetchPublicSheet(url, config.CRIS_PUBLIC_API_KEY, undefined, config.CRIS_API_PROXY_URL);
+      if ($("#cris-profile-url").value.trim() !== url) return;
+      pendingCrisProfile = profile;
+      renderCrisImportTargets(profile);
+      renderCrisProfilePreview(profile);
+      $("#cris-profile-apply").classList.remove("hidden");
+      message.textContent = "LEITURA CONCLUÍDA. CONFIRA A PRÉVIA E ESCOLHA O DESTINO.";
+      beep(720);
+    } catch (error) {
+      message.textContent = error.message;
+      beep(180, 0.12);
+    }
+  }
+
+  function applyCrisPublicProfile() {
+    if (!session.master) throw new Error("Somente o Mestre pode aplicar fichas.");
+    if (!pendingCrisProfile) throw new Error("Leia uma ficha pública antes de aplicar.");
+    const targetId = $("#cris-import-target").value;
+    const profile = pendingCrisProfile;
+    const adding = targetId === "__new__";
+    const target = agents.find(agent => agent.id === targetId);
+    if (!adding && !target) throw new Error("Selecione explicitamente um agente ou a opção de adicionar novo.");
+    if (adding && agents.some(agent => agent.fichaCris?.id === profile.id || agent.fichaUrl === profile.url)) {
+      throw new Error("Esta ficha já está associada a um agente. Selecione-o para atualizar em vez de duplicar.");
+    }
+    if (!window.confirm(adding
+      ? `Adicionar "${profile.nome}" como novo agente usando o nome da ficha do C.R.I.S.?`
+      : `Atualizar "${target.nome}" com a ficha C.R.I.S. de "${profile.nome}"? O agente passará a usar o nome da ficha.`)) return;
+
+    const agentId = adding ? createCrisAgentId(profile) : target.id;
+    const baseAgent = target || { id: agentId, nome: profile.nome, condicoes: [] };
+    const importedAgent = {
+      ...baseAgent,
+      id: agentId,
+      nome: profile.nome,
+      pv: profile.pvAtual, pvMax: profile.pvMax,
+      pe: profile.peAtual, peMax: profile.peMax,
+      san: profile.sanAtual, sanMax: profile.sanMax,
+      pesoAtual: profile.pesoAtual, pesoMax: profile.pesoMax,
+      inventario: profile.inventario.map(item => ({ ...item })),
+      fichaUrl: profile.url,
+      fichaCris: profile
+    };
+    const next = adding ? [...agents, importedAgent] : agents.map(agent => agent.id === target.id ? importedAgent : agent);
+    statusService.save(next);
+
+    const currentParticipants = sessionManager.getParticipantes();
+    const existing = currentParticipants.find(participant => participant.id === agentId);
+    const updatedParticipant = {
+      ...(existing || { id: agentId, nome: profile.nome, tipoEntidade: "jogador", lado: "grupo", isNPC: false }),
+      id: agentId,
+      nome: profile.nome,
+      jogador: profile.jogador,
+      origem: profile.origem,
+      classe: profile.classe,
+      nex: profile.nex,
+      pvAtual: profile.pvAtual, pvMax: profile.pvMax,
+      peAtual: profile.peAtual, peMax: profile.peMax,
+      sanAtual: profile.sanAtual, sanMax: profile.sanMax,
+      defesa: profile.defesa,
+      esquiva: profile.esquiva,
+      bloqueio: profile.bloqueio,
+      movimento: profile.movimento,
+      pePorTurno: profile.pePorTurno,
+      protecao: profile.protecao,
+      proficiencias: profile.proficiencias,
+      resistenciasTexto: profile.resistenciasTexto,
+      atributos: profile.atributos,
+      pericias: profile.pericias,
+      ataques: profile.ataques,
+      habilidades: profile.habilidades,
+      rituais: profile.rituais,
+      resistencias: profile.resistencias,
+      mochila: profile.inventario.map(item => item.nome),
+      fichaPersonalizada: true
+    };
+    const participants = existing
+      ? currentParticipants.map(participant => participant.id === agentId ? updatedParticipant : participant)
+      : [...currentParticipants, updatedParticipant];
+    sessionManager.definirParticipantes(participants);
+    const configAgentIndex = config.AGENTES.findIndex(agent => agent.id === agentId);
+    if (configAgentIndex >= 0) config.AGENTES[configAgentIndex] = { ...importedAgent };
+    else config.AGENTES.push({ ...importedAgent });
+    config.PARTICIPANTES_SESSAO ||= [];
+    const configParticipantIndex = config.PARTICIPANTES_SESSAO.findIndex(participant => participant.id === agentId);
+    const savedParticipant = sessionManager.getParticipantes().find(participant => participant.id === agentId);
+    if (configParticipantIndex >= 0) config.PARTICIPANTES_SESSAO[configParticipantIndex] = { ...savedParticipant };
+    else config.PARTICIPANTES_SESSAO.push({ ...savedParticipant });
+    pendingCrisProfile = null;
+    $("#cris-profile-apply").classList.add("hidden");
+    $("#cris-profile-message").textContent = adding
+      ? `AGENTE ADICIONADO // ${profile.nome}.`
+      : `FICHA APLICADA // ${profile.nome}.`;
+    beep(780);
+  }
+
+  function createCrisAgentId(profile) {
+    const stem = `cris-${profile.id.toLocaleLowerCase("en-US").replace(/[^a-z0-9_-]/g, "-")}`;
+    let id = stem;
+    let suffix = 2;
+    while (agents.some(agent => agent.id === id)) id = `${stem}-${suffix++}`;
+    return id;
+  }
+
+  function formatResistanceMap(resistencias = {}) {
+    return Object.entries(resistencias).map(([type, value]) => `${type}=${value}`).join(", ");
+  }
+  function parseResistanceMap(value) {
+    const resistencias = {};
+    const seen = new Set();
+    for (const entry of String(value || "").split(",").map(item => item.trim()).filter(Boolean)) {
+      const separator = entry.lastIndexOf("=");
+      if (separator <= 0) throw new TypeError(`Resistência inválida: "${entry}". Use Tipo=valor.`);
+      const type = entry.slice(0, separator).trim();
+      const amount = Number(entry.slice(separator + 1).trim());
+      const key = type.toLocaleLowerCase("pt-BR").normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+      if (!type || !Number.isFinite(amount) || amount < 0 || seen.has(key)) {
+        throw new TypeError(`Resistência inválida: "${entry}". Use tipo único e valor não negativo.`);
+      }
+      resistencias[type] = amount;
+      seen.add(key);
+    }
+    return resistencias;
+  }
+  function parseDamageTypes(value) {
+    const types = String(value || "").split(",").map(item => item.trim()).filter(Boolean);
+    const unique = new Set();
+    for (const type of types) {
+      const key = type.toLocaleLowerCase("pt-BR").normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+      if (unique.has(key)) throw new TypeError(`Tipo de dano repetido: "${type}".`);
+      unique.add(key);
+    }
+    return types;
+  }
+
+  function parseOfficialInventory(value) {
+    const catalog = window.CRISItensOficiais.ITENS;
+    const itemLookup = new Map(catalog.map(item => [item.nome.toLocaleLowerCase("pt-BR"), item.nome]));
+    const rawInventory = String(value || "").split(",").map(item => item.trim()).filter(Boolean);
+    return [...new Set(rawInventory.map(rawName => {
+      const canonical = itemLookup.get(rawName.toLocaleLowerCase("pt-BR"));
+      if (!canonical) throw new TypeError(`Item fora do catálogo: ${rawName}.`);
+      return canonical;
+    }))];
+  }
+
+  function parseJsonValue(value, label, fallback) {
+    const source = String(value || "").trim();
+    if (!source) return fallback;
+    try {
+      return JSON.parse(source);
+    } catch (error) {
+      throw new TypeError(`${label}: JSON inválido (${error.message}).`);
+    }
+  }
+
+  function renderParticipantSheet(person) {
+    if (!person.isNPC) return "";
+    const id = escapeHtml(person.id);
+    const textField = (label, field, value, type = "text") =>
+      `<label>${label}<input type="${type}" value="${escapeHtml(value ?? "")}" data-sheet-id="${id}" data-sheet-field="${field}"${type === "number" ? ' data-sheet-number="true"' : ""}></label>`;
+    const jsonField = (label, field, value) =>
+      `<label>${label}<textarea rows="2" data-sheet-id="${id}" data-sheet-json="${field}">${escapeHtml(JSON.stringify(value ?? (field === "atributos" ? {} : [])))}</textarea></label>`;
+    return `<details class="participant-defenses"><summary>FICHA COMPLETA // ${escapeHtml(person.nome)}</summary>
+      <label class="inline-check"><input type="checkbox" data-sheet-id="${id}" data-sheet-active ${person.ativo ? "checked" : ""}> ATIVO NA CENA</label>
+      <div class="form-grid three">
+        ${textField("NEX", "nex", person.nex, "number")}${textField("VD", "vd", person.vd, "number")}${textField("DEFESA", "defesa", person.defesa, "number")}
+        ${textField("PV ATUAL", "pvAtual", person.pvAtual, "number")}${textField("PV MÁX.", "pvMax", person.pvMax, "number")}${textField("INICIATIVA", "iniciativa", person.iniciativa, "number")}
+        ${textField("PE ATUAL", "peAtual", person.peAtual, "number")}${textField("PE MÁX.", "peMax", person.peMax, "number")}${textField("ELEMENTO", "elemento", person.elemento)}
+        ${textField("SAN ATUAL", "sanAtual", person.sanAtual, "number")}${textField("SAN MÁX.", "sanMax", person.sanMax, "number")}${textField("RD GLOBAL", "rd", person.rd, "number")}
+      </div>
+      ${textField("BÔNUS DE ATAQUE SUGERIDO", "bonusAtaqueSugerido", person.bonusAtaqueSugerido, "number")}
+      ${textField("DANO MÉDIO SUGERIDO", "danoMedioSugerido", person.danoMedioSugerido, "number")}
+      ${textField("DT DE HABILIDADES SUGERIDA", "dtHabilidadesSugerida", person.dtHabilidadesSugerida, "number")}
+      ${textField("MOTIVAÇÃO", "motivacao", person.motivacao)}
+      ${textField("TEMPERAMENTO", "temperamento", person.temperamento)}
+      <label>DESCRIÇÃO / OBSERVAÇÕES<textarea rows="2" data-sheet-id="${id}" data-sheet-field="descricao">${escapeHtml(person.descricao)}</textarea></label>
+      <label>MOCHILA // ITENS DO CATÁLOGO<input value="${escapeHtml((person.mochila || []).join(", "))}" data-sheet-id="${id}" data-sheet-inventory></label>
+      <label>RESISTÊNCIAS // TIPO=VALOR<input value="${escapeHtml(formatResistanceMap(person.resistencias))}" data-sheet-id="${id}" data-sheet-defense="resistencias" placeholder="Físico=5, Fogo=10"></label>
+      <label>VULNERABILIDADES<input value="${escapeHtml((person.vulnerabilidades || []).join(", "))}" data-sheet-id="${id}" data-sheet-defense="vulnerabilidades"></label>
+      <label>IMUNIDADES<input value="${escapeHtml((person.imunidades || []).join(", "))}" data-sheet-id="${id}" data-sheet-defense="imunidades"></label>
+      ${jsonField("ATRIBUTOS // JSON DE VALORES NUMÉRICOS", "atributos", person.atributos)}
+      ${jsonField("PERÍCIAS // JSON", "pericias", person.pericias)}
+      ${jsonField("ATAQUES // JSON", "ataques", person.ataques)}
+      ${jsonField("HABILIDADES // JSON", "habilidades", person.habilidades)}
+    </details>`;
+  }
+
+  function renderTacticalPanel() {
+    const participants = sessionManager.getParticipantes();
+    const list = $("#participant-list");
+    const enemySelect = $("#tactical-enemy");
+    if (!list || !enemySelect) return;
+    list.innerHTML = participants.map(person => `<div class="participant-row"><span><b>${escapeHtml(person.nome)}</b><small>${escapeHtml(person.tipoEntidade.replaceAll("_", " "))} // ${escapeHtml(person.lado)}${person.isNPC ? " // NPC" : ""}${person.elemento ? ` // ${escapeHtml(person.elemento)}` : ""}</small></span><button type="button" data-remove-participant="${escapeHtml(person.id)}" aria-label="Remover ${escapeHtml(person.nome)}">×</button></div>${renderParticipantSheet(person)}`).join("") || '<p class="empty-inventory">NENHUM PARTICIPANTE NA CENA</p>';
+    const enemies = participants.filter(person => person.ativo && person.lado === "ameaca");
+    const selected = enemySelect.value;
+    enemySelect.innerHTML = enemies.map(person => `<option value="${escapeHtml(person.id)}">${escapeHtml(person.nome)} // ${escapeHtml(person.tipoEntidade.replaceAll("_", " "))}</option>`).join("") || '<option value="">Sem ameaças na cena</option>';
+    if (enemies.some(person => person.id === selected)) enemySelect.value = selected;
+    const balanceTarget = $("#balance-target");
+    if (balanceTarget) {
+      const selectedTarget = balanceTarget.value;
+      balanceTarget.innerHTML = enemies.map(person => `<option value="${escapeHtml(person.id)}">${escapeHtml(person.nome)} // ${escapeHtml(person.tipoEntidade.replaceAll("_", " "))}</option>`).join("") || '<option value="">Sem ameaças ativas</option>';
+      if (enemies.some(person => person.id === selectedTarget)) balanceTarget.value = selectedTarget;
+    }
+    const npcSelect = $("#npc-response-participant");
+    if (npcSelect) {
+      const selectedNpc = npcSelect.value;
+      const npcs = participants.filter(person => person.ativo && person.isNPC);
+      npcSelect.innerHTML = npcs.map(person => `<option value="${escapeHtml(person.id)}">${escapeHtml(person.nome)} // ${escapeHtml(person.tipoEntidade.replaceAll("_", " "))}</option>`).join("") || '<option value="">Nenhum NPC ativo</option>';
+      if (npcs.some(person => person.id === selectedNpc)) npcSelect.value = selectedNpc;
+    }
+    const damageSelect = $("#damage-npc");
+    if (damageSelect) {
+      const selectedTarget = damageSelect.value;
+      const npcs = participants.filter(person => person.ativo && person.isNPC);
+      damageSelect.innerHTML = npcs.map(person => `<option value="${escapeHtml(person.id)}">${escapeHtml(person.nome)} // PV ${person.pvAtual}</option>`).join("") || '<option value="">Nenhum NPC ativo</option>';
+      if (npcs.some(person => person.id === selectedTarget)) damageSelect.value = selectedTarget;
+    }
+  }
+
+  function renderNpcResponseHistory() {
+    const root = $("#npc-response-history");
+    if (!root) return;
+    root.innerHTML = npcResponseHistory.length
+      ? `<h4>ÚLTIMOS DESFECHOS</h4>${npcResponseHistory.map(entry => `<div class="npc-history-entry"><b>${escapeHtml(entry.npc)} // ${escapeHtml(entry.resultado.toUpperCase())}</b><small>${escapeHtml(entry.horario)} · ${escapeHtml(entry.situacao)}</small></div>`).join("")}`
+      : "";
+  }
+
+  function generateNpcResponse() {
+    const npc = sessionManager.getParticipantes().find(person => person.id === $("#npc-response-participant").value);
+    const situation = $("#npc-response-situation").value.trim();
+    const card = $("#npc-response-card");
+    if (!npc || !situation) {
+      card.textContent = "Selecione um NPC ativo e descreva a situação.";
+      return;
+    }
+    try {
+      const suggestion = window.CRISTactics.gerarRespostaNPC(npc, situation);
+      currentNpcProposal = { npc, situation, suggestion };
+      card.innerHTML = `<div class="tactic-posture">${escapeHtml(suggestion.posturaAtual)}</div><div><span>ALVO / SITUAÇÃO</span><b>${escapeHtml(suggestion.alvoRecomendado)}</b></div><div><span>AÇÃO SUGERIDA</span><p>${escapeHtml(suggestion.acaoSugerida)}</p></div><small>MOTIVAÇÃO: ${escapeHtml(suggestion.motivacao)}</small><div class="npc-outcome-actions"><span>COMO A AÇÃO SE RESOLVEU?</span><button type="button" data-npc-outcome="sucesso">SUCESSO</button><button type="button" data-npc-outcome="falha">FALHA</button><button type="button" data-npc-outcome="neutralidade">NEUTRALIDADE</button></div>`;
+    } catch (error) {
+      currentNpcProposal = null;
+      card.textContent = error.message;
+    }
+  }
+
+  function recordNpcOutcome(outcome) {
+    if (!currentNpcProposal) return;
+    try {
+      const { npc, situation } = currentNpcProposal;
+      const resolution = window.CRISTactics.gerarRespostaNPC(npc, situation, outcome);
+      const labels = { sucesso: "SUCESSO", falha: "FALHA", neutralidade: "NEUTRALIDADE" };
+      const entry = {
+        npc: npc.nome,
+        situacao: situation,
+        resultado: labels[outcome],
+        resposta: resolution.respostaResultado,
+        horario: new Date().toLocaleString("pt-BR")
+      };
+      npcResponseHistory = [entry, ...npcResponseHistory].slice(0, 8);
+      let saveWarning = "";
+      try {
+        saveNpcResponseHistory();
+      } catch (error) {
+        console.error("Não foi possível salvar o histórico de respostas dos NPCs.", error);
+        saveWarning = ` O histórico não foi salvo: ${error.message}`;
+      }
+      $("#npc-response-card").innerHTML = `<div class="tactic-posture">${escapeHtml(entry.resultado)} // ${escapeHtml(npc.nome)}</div><p>${escapeHtml(resolution.respostaResultado)}</p><small>Desfecho narrativo registrado; nenhum atributo é alterado automaticamente.${escapeHtml(saveWarning)}</small>`;
+      renderNpcResponseHistory();
+      currentNpcProposal = null;
+    } catch (error) {
+      $("#npc-response-card").textContent = error.message;
+    }
+  }
+
+  function renderRaidPanel() {
+    const location = $("#raid-location");
+    const difficulty = $("#raid-difficulty");
+    const roster = $("#raid-roster");
+    if (!location || !difficulty || !roster) return;
+    location.value = raidPlan.local;
+    difficulty.value = raidPlan.dificuldade;
+    roster.innerHTML = raidPlan.npcs.map(npc => `<div class="raid-member"><label class="inline-check"><input type="checkbox" data-raid-selected="${escapeHtml(npc.id)}" ${npc.enviado ? "checked" : ""}> <b>${escapeHtml(npc.nome)}</b></label><span>NEX</span><input type="number" min="0" max="100" value="${npc.nex}" data-raid-nex="${escapeHtml(npc.id)}"><button type="button" data-raid-remove="${escapeHtml(npc.id)}" aria-label="Remover ${escapeHtml(npc.nome)}">×</button></div>`).join("") || '<p class="empty-inventory">NENHUM NPC CADASTRADO</p>';
+  }
+
+  function addRaidNpc(event) {
+    event.preventDefault();
+    const name = $("#raid-npc-name").value.trim();
+    const nex = Number($("#raid-npc-nex").value);
+    if (!name || !Number.isInteger(nex) || nex < 0 || nex > 100) {
+      $("#raid-result").textContent = "Informe um nome e um NEX inteiro entre 0 e 100.";
+      return;
+    }
+    const baseId = name.toLocaleLowerCase("pt-BR").normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "npc";
+    let id = `${baseId}-${Date.now()}`;
+    while (raidPlan.npcs.some(npc => npc.id === id)) id = `${baseId}-${Date.now()}-${raidPlan.npcs.length}`;
+    raidPlan.npcs.push({ id, nome: name, nex, enviado: true });
+    $("#raid-add-form").reset();
+    renderRaidPanel();
+    try {
+      saveRaidPlan();
+      $("#raid-result").textContent = `${name} adicionado à equipe disponível.`;
+    } catch (error) {
+      $("#raid-result").textContent = `Falha ao salvar o NPC da raid: ${error.message}`;
+    }
+  }
+
+  function evaluateRaid() {
+    const card = $("#raid-result");
+    raidPlan.local = $("#raid-location").value.trim();
+    raidPlan.dificuldade = $("#raid-difficulty").value;
+    const selected = raidPlan.npcs.filter(npc => npc.enviado);
+    try {
+      const result = window.CRISTactics.calcularRaid(selected, raidPlan.dificuldade);
+      const candidates = raidPlan.npcs.filter(npc => !npc.enviado).sort((a, b) => b.nex - a.nex);
+      const projected = [...selected];
+      const additions = [];
+      let projectedResult = result;
+      for (const npc of candidates) {
+        if (projectedResult.veredito === "FORÇA RECOMENDADA") break;
+        projected.push(npc);
+        additions.push(npc.nome);
+        projectedResult = window.CRISTactics.calcularRaid(projected, raidPlan.dificuldade);
+      }
+      const recommendation = result.veredito === "FORÇA RECOMENDADA"
+        ? "A composição selecionada atinge a faixa sugerida."
+        : projectedResult.veredito === "FORÇA RECOMENDADA"
+          ? `Considere enviar também: ${additions.map(escapeHtml).join(", ")}.`
+          : `Ainda faltam ${result.lacunaNex} NEX e ${result.lacunaNPCs} NPC(s) para a referência; cadastre ou selecione reforços.`;
+      card.innerHTML = `<b>${escapeHtml(result.veredito)} // RAID ${escapeHtml(result.dificuldadeNome.toUpperCase())}</b><div class="balance-stats">LOCAL: ${escapeHtml(raidPlan.local || "NÃO DEFINIDO")}<br>NEX ENVIADO: ${result.nexTotal} / ${result.nexNecessario}<br>EQUIPE: ${result.quantidadeNPCs} / mínimo ${result.minimoNPCs}</div><p>${recommendation}</p><small>${escapeHtml(result.observacao)}</small>`;
+      saveRaidPlan();
+    } catch (error) {
+      card.textContent = error.message;
+    }
+  }
+
+  function renderBalanceCard() {
+    const card = $("#balance-card");
+    try {
+      const participants = sessionManager.getParticipantes();
+      const activeHostiles = participants.filter(person => person.ativo && person.lado === "ameaca").length;
+      const additionalHostiles = Number($("#enemy-count").value);
+      if (!Number.isInteger(additionalHostiles) || additionalHostiles < 0) {
+        throw new TypeError("A quantidade adicional de ameaças precisa ser um inteiro não negativo.");
+      }
+      const result = window.CRISTactics.calcularBalanceamento(
+        participants,
+        $("#threat-level").value,
+        { quantidadeInimigos: activeHostiles + additionalHostiles }
+      );
+      card.innerHTML = `<b>${escapeHtml(result.categoria.toUpperCase())} // VD ${result.VD_Sugerido} POR AMEAÇA</b><div class="balance-stats">PV ${result.PV} · DEF ${result.Defesa} · ATAQUE +${result.Bonus_Ataque}<br>DANO/TURNO ${result.Dano_Medio_Por_Turno} · DT ${result.DT_Habilidades}<br>RD ${result.RD_Sugerida} · RESIST. SUGERIDA ${result.Resistencia_Dano_Sugerida_Percentual}% · AÇÕES EXTRAS ${result.Acoes_Extras}</div><small>${result.quantidadeAliados} aliados // ${activeHostiles} ameaças ativas + ${additionalHostiles} adicionais // NEX médio ${result.NEX_Medio} // ${escapeHtml(result.observacao)}</small>`;
+    } catch (error) {
+      card.textContent = error.message;
+    }
+  }
+
+  function calculateCreatureBalance() {
+    const card = $("#creature-balance-result");
+    const id = $("#balance-target").value;
+    const participants = sessionManager.getParticipantes();
+    const target = participants.find(person => person.id === id && person.ativo && person.lado === "ameaca");
+    if (!target) {
+      pendingCreatureBalance = null;
+      $("#creature-balance-apply").classList.add("hidden");
+      card.textContent = "Selecione uma ameaça ativa para balancear.";
+      return;
+    }
+    try {
+      const activeHostiles = participants.filter(person => person.ativo && person.lado === "ameaca").length;
+      const additionalHostiles = Number($("#enemy-count").value);
+      if (!Number.isInteger(additionalHostiles) || additionalHostiles < 0) {
+        throw new TypeError("A quantidade adicional de ameaças precisa ser um inteiro não negativo.");
+      }
+      const result = window.CRISTactics.calcularBalanceamento(participants, $("#threat-level").value, {
+        quantidadeInimigos: activeHostiles + additionalHostiles
+      });
+      pendingCreatureBalance = { id: target.id, result };
+      card.innerHTML = `<b>${escapeHtml(target.nome)} // SUGESTÃO ${escapeHtml(result.categoria.toUpperCase())}</b><div class="balance-stats">VD ${result.VD_Sugerido} · PV ${result.PV} · DEF ${result.Defesa} · RD ${result.RD_Sugerida}<br>ATAQUE +${result.Bonus_Ataque} · DANO MÉDIO ${result.Dano_Medio_Por_Turno} · DT ${result.DT_Habilidades}<br>AÇÕES EXTRAS ${result.Acoes_Extras} · ${result.quantidadeInimigos} ameaças consideradas</div><small>Ajuste heurístico baseado em ${result.quantidadeAliados} aliados, NEX médio ${result.NEX_Medio}. A ficha só muda após confirmação.</small>`;
+      $("#creature-balance-apply").classList.remove("hidden");
+    } catch (error) {
+      pendingCreatureBalance = null;
+      $("#creature-balance-apply").classList.add("hidden");
+      card.textContent = error.message;
+    }
+  }
+
+  function invalidateCreatureBalance() {
+    if (!pendingCreatureBalance) return;
+    pendingCreatureBalance = null;
+    $("#creature-balance-apply").classList.add("hidden");
+    $("#creature-balance-result").textContent = "Parâmetros alterados. Calcule novamente para gerar uma sugestão atual.";
+  }
+
+  function applyCreatureBalance() {
+    if (!pendingCreatureBalance) return;
+    const { id, result } = pendingCreatureBalance;
+    const target = sessionManager.getParticipantes().find(person => person.id === id && person.ativo && person.lado === "ameaca");
+    if (!target) {
+      pendingCreatureBalance = null;
+      $("#creature-balance-apply").classList.add("hidden");
+      $("#creature-balance-result").textContent = "A ameaça deixou de estar ativa. Calcule novamente antes de aplicar.";
+      return;
+    }
+    try {
+      sessionManager.atualizar(id, {
+        vd: result.VD_Sugerido,
+        pvMax: result.PV,
+        pvAtual: Math.min(target.pvAtual, result.PV),
+        defesa: result.Defesa,
+        rd: result.RD_Sugerida,
+        bonusAtaqueSugerido: result.Bonus_Ataque,
+        danoMedioSugerido: result.Dano_Medio_Por_Turno,
+        dtHabilidadesSugerida: result.DT_Habilidades
+      });
+      $("#creature-balance-result").innerHTML = `<b>FICHA ATUALIZADA // ${escapeHtml(target.nome)}</b><div class="balance-stats">VD ${result.VD_Sugerido} · PV ${Math.min(target.pvAtual, result.PV)}/${result.PV} · DEF ${result.Defesa} · RD ${result.RD_Sugerida}<br>ATAQUE +${result.Bonus_Ataque} · DANO MÉDIO ${result.Dano_Medio_Por_Turno} · DT ${result.DT_Habilidades}</div><small>PV atual foi preservado, limitado ao novo máximo. Abra FICHA COMPLETA para editar os valores.</small>`;
+      pendingCreatureBalance = null;
+      $("#creature-balance-apply").classList.add("hidden");
+    } catch (error) {
+      $("#creature-balance-result").textContent = `Não foi possível aplicar o balanceamento: ${error.message}`;
+    }
+  }
+
+  function renderProtocolEditor() {
+    $("#protocol-title").value = config.PROTOCOLO_ATIVO.titulo;
+    $("#protocol-text").value = config.PROTOCOLO_ATIVO.texto;
+  }
+
+  function renderClueOrganizer() {
+    const root = $("#clue-organizer");
+    if (!root) return;
+    syncSessionRecordsFromPages();
+    clueRegistry.clear();
+    const entries = [];
+    const addEntry = (page, kind, itemId, title, source, getHidden, setHidden) => {
+      const key = `${page.id}::${kind}::${itemId}`;
+      const hidden = getHidden();
+      clueRegistry.set(key, { page, source, itemId, kind, getHidden, setHidden });
+      entries.push({
+        key, page, kind, itemId, title: title || "PISTA SEM TÍTULO",
+        sessao: String(source.sessao || "").trim(), hidden
+      });
+    };
+    pages.forEach(page => {
+      addEntry(page, "PÁGINA", page.id, page.titulo, page, () => Boolean(page.oculto), value => { page.oculto = value; });
+      if (page.conteudo) {
+        addEntry(page, "TEXTO", "conteudo", page.titulo, page,
+          () => Boolean(page.conteudoOculto), value => { page.conteudoOculto = value; });
+      }
+      const collections = [
+        ["INFORMAÇÃO", page.informacoes, (item, index) => item.id || `informacao-${index + 1}`, item => item.titulo],
+        ["BLOCO", page.blocos, (item, index) => item.id || `bloco-${index + 1}`, item => item.titulo || item.rotulo],
+        ["HOTSPOT", page.hotspots, (item, index) => item.id || `hotspot-${index + 1}`, (item, index) => item.titulo || `PONTO ${index + 1}`],
+        ["PONTO", page.pontosInterativos, (item, index) => item.id || `ponto-${index + 1}`, (item, index) => item.titulo || `PONTO ${index + 1}`],
+        ["TOKEN", page.tokens, (item, index) => item.id || `token-${item.participanteId || index + 1}`, item => item.nome || item.participanteId],
+        ["ILUMINAÇÃO", page.iluminacoes, (item, index) => item.id || `luz-${index + 1}`, (item, index) => item.nome || `LUZ ${index + 1}`],
+        ["OBJETO FÍSICO", page.elementos, (item, index) => item.id || `elemento-${index + 1}`, item => item.rotulo || item.id],
+        ["ZONA", page.zonas, (item, index) => item.id || `zona-${index + 1}`, item => item.rotulo || item.id]
+      ];
+      collections.forEach(([kind, collection, getId, getTitle]) => {
+        (collection || []).forEach((item, index) => {
+          addEntry(page, kind, getId(item, index), getTitle(item, index), item,
+            () => Boolean(item.oculto), value => { item.oculto = value; });
+        });
+      });
+    });
+    entries.sort((a, b) => (a.sessao || "SEM SESSÃO").localeCompare(b.sessao || "SEM SESSÃO", "pt-BR") ||
+      a.page.titulo.localeCompare(b.page.titulo, "pt-BR") || a.title.localeCompare(b.title, "pt-BR"));
+    const sessions = [...new Set([
+      ...config.SESSOES.map(item => item.nome),
+      ...entries.map(entry => entry.sessao).filter(Boolean)
+    ])].sort((a, b) => a.localeCompare(b, "pt-BR"));
+    const groups = new Map();
+    entries.forEach(entry => {
+      const name = entry.sessao || "SEM SESSÃO";
+      if (!groups.has(name)) groups.set(name, []);
+      groups.get(name).push(entry);
+    });
+    sessions.forEach(name => { if (!groups.has(name)) groups.set(name, []); });
+    root.innerHTML = `<datalist id="clue-session-options">${sessions.map(name => `<option value="${escapeHtml(name)}"></option>`).join("")}</datalist>${[...groups].map(([name, group]) => {
+      const sessionRecord = config.SESSOES.find(item => item.nome === name);
+      const sessionControl = sessionRecord
+        ? `<button type="button" class="clue-session-toggle" data-session-toggle="${escapeHtml(name)}">${sessionRecord.oculto ? "[ REEXIBIR SESSÃO ]" : "[ OCULTAR SESSÃO ]"}</button>`
+        : "";
+      return `<section class="clue-session-group"><header><h4>${escapeHtml(name)}</h4>${sessionControl}</header>${group.map(entry => {
+        const editControl = entry.kind === "PÁGINA"
+          ? `<button type="button" class="clue-edit-button" data-clue-edit="${escapeHtml(entry.key)}">EDITAR PISTA</button>`
+          : entry.kind === "HOTSPOT"
+            ? `<button type="button" class="clue-edit-button" data-clue-edit="${escapeHtml(entry.key)}">EDITAR PONTO</button>`
+            : entry.kind === "PONTO"
+              ? `<button type="button" class="clue-edit-button" data-clue-edit="${escapeHtml(entry.key)}">EDITAR PONTO DE CLIQUE</button>`
+            : entry.kind === "BLOCO" && entry.source?.tipo === "log"
+              ? `<button type="button" class="clue-edit-button" data-clue-edit="${escapeHtml(entry.key)}">EDITAR ÁUDIO</button>`
+              : "";
+        return `<div class="clue-entry" data-clue-entry="${escapeHtml(entry.key)}"><div class="clue-entry-title"><b>${escapeHtml(entry.title)}</b><small>${escapeHtml(entry.page.titulo)} // ${escapeHtml(entry.kind)}</small>${editControl}</div><label>SESSÃO<input data-clue-session="${escapeHtml(entry.key)}" list="clue-session-options" value="${escapeHtml(entry.sessao)}" placeholder="Ex.: Sessão 01"></label><label class="inline-check clue-visibility"><input type="checkbox" data-clue-hidden="${escapeHtml(entry.key)}" ${entry.hidden ? "checked" : ""}> OCULTAR DOS JOGADORES</label></div>`;
+      }).join("")}</section>`;
+    }).join("")}`;
+  }
+
+  function addClueSession() {
+    const name = window.prompt("NOME DA NOVA SESSÃO");
+    if (name === null) return;
+    const normalized = name.trim();
+    if (!normalized) throw new TypeError("Informe um nome para a sessão.");
+    if (config.SESSOES.some(item => item.nome.toLocaleLowerCase("pt-BR") === normalized.toLocaleLowerCase("pt-BR"))) {
+      throw new TypeError("Já existe uma sessão com esse nome.");
+    }
+    ensureSessionRecord(normalized);
+    renderClueOrganizer();
+    renderNavigation();
+  }
+
+  function openClueEditor(page = null) {
+    pendingClueEdit = page;
+    $("#clue-create-form").reset();
+    $("#clue-create-heading").textContent = page ? "EDITAR PISTA" : "ADICIONAR PISTA";
+    $("#clue-create-save").textContent = page ? "[ SALVAR ALTERAÇÕES ]" : "[ SALVAR PISTA ]";
+    $("#clue-create-type").disabled = Boolean(page);
+    const options = [...new Set(config.SESSOES.map(item => item.nome))];
+    if (page?.sessao && !options.includes(page.sessao)) options.push(page.sessao);
+    $("#clue-create-session").innerHTML = `<option value="">SEM SESSÃO</option>${options.map(name => `<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`).join("")}`;
+    const destinations = pages.filter(item => item.id !== page?.id);
+    const destinationOptions = `<option value="">SELECIONE UMA PISTA</option>${destinations.map(item => `<option value="${escapeHtml(item.id)}">${escapeHtml(item.titulo)} // ${escapeHtml(item.tipo)}</option>`).join("")}`;
+    $("#clue-phone-page").innerHTML = destinationOptions;
+    $("#clue-site-success-page").innerHTML = `<option value="">NENHUMA // NÃO NAVEGAR</option>${destinations.map(item => `<option value="${escapeHtml(item.id)}">${escapeHtml(item.titulo)} // ${escapeHtml(item.tipo)}</option>`).join("")}`;
+    $("#clue-create-title").value = page?.titulo || "";
+    $("#clue-create-session").value = page?.sessao || "";
+    $("#clue-create-hidden").checked = Boolean(page?.oculto);
+    const type = page ? ({
+      mapa_interativo: "imagem",
+      imagem_clicavel: "imagem",
+      site_investigativo: "site",
+      telefone_interativo: "telefone",
+      modelo3d: "modelo3d",
+      mapa_3d: "mapa3d",
+      fisica_interativa: "fisica"
+    }[page.tipo] || page.tipo) : "texto";
+    $("#clue-create-type").value = type;
+    $("#clue-create-content").value = page?.conteudo || "";
+    $("#clue-image-front").value = page ? (page.imagemFrente ?? page.imagem ?? page.src ?? "") : "";
+    $("#clue-image-front-text").value = page?.transcricaoFrente ?? page?.transcricao ?? "";
+    $("#clue-image-back").value = page?.imagemVerso || "";
+    $("#clue-image-back-text").value = page?.transcricaoVerso || "";
+    const audioBlock = page?.blocos?.find(block => block.tipo === "log");
+    $("#clue-audio-source").value = audioBlock?.src || "";
+    $("#clue-audio-duration").value = audioBlock?.duracao || "";
+    $("#clue-audio-transcript").value = audioBlock?.texto || "";
+    $("#clue-site-code").value = page?.codigoSite || "";
+    $("#clue-site-success-page").value = page?.paginaAoResolver || "";
+    $("#clue-phone-number").value = page?.numeroCorreto || "";
+    $("#clue-phone-action").value = page?.acaoAoAcertar?.tipo || "mensagem";
+    $("#clue-phone-message").value = page?.acaoAoAcertar?.texto || "";
+    $("#clue-phone-audio").value = page?.acaoAoAcertar?.audio || "";
+    if (page?.acaoAoAcertar?.pagina) $("#clue-phone-page").value = page.acaoAoAcertar.pagina;
+    $("#clue-model-source").value = page?.modelo || page?.src || "";
+    $("#clue-model-mobile").value = page?.modeloMobile || "";
+    $("#clue-map-width").value = page?.grade?.largura || 14;
+    $("#clue-map-depth").value = page?.grade?.profundidade || 10;
+    $("#clue-create-message").textContent = "";
+    syncClueCreateFields();
+    $("#clue-create-dialog").showModal();
+  }
+
+  function syncClueCreateFields() {
+    const type = $("#clue-create-type").value;
+    $("#clue-fields-text").classList.toggle("hidden", !["texto", "relatorio"].includes(type));
+    $("#clue-fields-image").classList.toggle("hidden", type !== "imagem");
+    $("#clue-fields-audio").classList.toggle("hidden", type !== "audio");
+    $("#clue-fields-site").classList.toggle("hidden", type !== "site");
+    $("#clue-fields-phone").classList.toggle("hidden", type !== "telefone");
+    $("#clue-fields-model").classList.toggle("hidden", type !== "modelo3d");
+    $("#clue-fields-map3d").classList.toggle("hidden", type !== "mapa3d");
+    $("#clue-fields-physics").classList.toggle("hidden", type !== "fisica");
+  }
+
+  function saveClue(event) {
+    event.preventDefault();
+    const type = $("#clue-create-type").value;
+    const title = $("#clue-create-title").value.trim();
+    const sessionName = $("#clue-create-session").value.trim();
+    const hidden = $("#clue-create-hidden").checked;
+    const message = $("#clue-create-message");
+    if (!title) {
+      message.textContent = "INFORME UM TÍTULO PARA A PISTA.";
+      return;
+    }
+    const page = pendingClueEdit;
+    const id = page?.id || `pista-${slugify(title) || "nova"}-${Date.now().toString(36)}`;
+    const data = {
+      id,
+      titulo: title,
+      subtitulo: page?.subtitulo || "ARQUIVO INDIVIDUAL // INVESTIGAÇÃO",
+      sessao: sessionName,
+      oculto: hidden,
+      bloqueio: page?.bloqueio || null
+    };
+    if (type === "texto" || type === "relatorio") {
+      data.tipo = type;
+      data.conteudo = $("#clue-create-content").value;
+    } else if (type === "imagem") {
+      data.tipo = "mapa_interativo";
+      data.imagemFrente = $("#clue-image-front").value.trim();
+      data.altFrente = title;
+      data.transcricaoFrente = $("#clue-image-front-text").value;
+      data.imagemVerso = $("#clue-image-back").value.trim();
+      data.altVerso = `${title} // VERSO`;
+      data.transcricaoVerso = $("#clue-image-back-text").value;
+      data.hotspots = page?.hotspots || [];
+    } else if (type === "audio") {
+      const source = $("#clue-audio-source").value.trim();
+      if (!source || !isValidAudioSource(source)) {
+        message.textContent = "INFORME UMA URL HTTPS OU CAMINHO RELATIVO DE ÁUDIO VÁLIDO.";
+        return;
+      }
+      data.tipo = "texto";
+      data.conteudo = "";
+      data.blocos = [{ id: `${id}-audio`, tipo: "log", titulo: title, src: source, duracao: $("#clue-audio-duration").value.trim(), texto: $("#clue-audio-transcript").value, sessao: sessionName, oculto: hidden }];
+    } else if (type === "site") {
+      data.tipo = "site_investigativo";
+      data.codigoSite = $("#clue-site-code").value || "<!doctype html><html lang=\"pt-BR\"><meta charset=\"utf-8\"><body><h1>ARQUIVO EM BRANCO</h1></body></html>";
+      data.paginaAoResolver = $("#clue-site-success-page").value || null;
+    } else if (type === "telefone") {
+      const number = $("#clue-phone-number").value.replace(/\D/g, "");
+      const actionType = $("#clue-phone-action").value;
+      if (!/^\d{1,20}$/.test(number)) {
+        message.textContent = "O NÚMERO PRECISA TER DE 1 A 20 DÍGITOS.";
+        return;
+      }
+      if (actionType === "audio" && !isValidAudioSource($("#clue-phone-audio").value.trim())) {
+        message.textContent = "INFORME UM ÁUDIO HTTPS OU CAMINHO RELATIVO VÁLIDO.";
+        return;
+      }
+      if (actionType === "pagina" && !pages.some(item => item.id === $("#clue-phone-page").value && item.id !== page?.id)) {
+        message.textContent = "SELECIONE OUTRA PISTA COMO DESTINO.";
+        return;
+      }
+      data.tipo = "telefone_interativo";
+      data.numeroCorreto = number;
+      data.acaoAoAcertar = actionType === "pagina"
+        ? { tipo: "pagina", pagina: $("#clue-phone-page").value }
+        : { tipo: actionType, texto: $("#clue-phone-message").value, audio: $("#clue-phone-audio").value.trim() };
+    } else if (type === "modelo3d") {
+      const source = $("#clue-model-source").value.trim();
+      if (!source) {
+        message.textContent = "INFORME O CAMINHO OU A URL DO MODELO 3D.";
+        return;
+      }
+      data.tipo = "modelo3d";
+      data.modelo = source;
+      data.modeloMobile = $("#clue-model-mobile").value.trim();
+      data.hotspots = page?.hotspots || [];
+    } else if (type === "mapa3d") {
+      data.tipo = "mapa_3d";
+      data.grade = { largura: Number($("#clue-map-width").value) || 14, profundidade: Number($("#clue-map-depth").value) || 10, tamanho: 1 };
+      data.tokens = page?.tokens || [];
+      data.iluminacoes = page?.iluminacoes || [];
+    } else {
+      data.tipo = "fisica_interativa";
+      data.largura = page?.largura || 820;
+      data.altura = page?.altura || 470;
+      data.elementos = page?.elementos || [];
+      data.zonas = page?.zonas || [];
+    }
+    if (page) Object.assign(page, data);
+    else pages.push(data);
+    ensureSessionRecord(sessionName);
+    syncSessionRecordsFromPages();
+    $("#clue-create-dialog").close();
+    pendingClueEdit = null;
+    renderNavigation();
+    renderClueOrganizer();
+    openPage(id);
+    if (!["mapa_3d", "modelo3d"].includes(data.tipo)) {
+      $("#status-user").textContent = `OPERADOR: ${String(session.user || "").toUpperCase()} // PISTA SALVA`;
+    }
+    beep(740);
+  }
+
+  function updateClueMetadata(event) {
+    const target = event.target;
+    const key = target.dataset.clueSession || target.dataset.clueHidden;
+    if (!key) return;
+    const entry = clueRegistry.get(key);
+    if (!entry) return;
+    if (target.hasAttribute("data-clue-session")) {
+      entry.source.sessao = target.value.trim();
+      if (entry.kind !== "PÁGINA") {
+        const dedicated = pages.find(page => page.origemDedicada?.paginaId === entry.page.id && page.origemDedicada?.itemId === entry.itemId);
+        if (dedicated) {
+          dedicated.sessao = entry.source.sessao;
+          dedicated.origemDedicada.sessao = entry.source.sessao;
+        }
+      }
+    } else {
+      entry.setHidden(target.checked);
+      if (target.checked) {
+        const hiddenKey = secretKey(entry.page.id, entry.itemId);
+        revealedContent.delete(hiddenKey);
+        localStorage.setItem(revealStorageKey, JSON.stringify([...revealedContent]));
+      }
+      if (entry.kind !== "PÁGINA") {
+        const dedicated = pages.find(page => page.origemDedicada?.paginaId === entry.page.id && page.origemDedicada?.itemId === entry.itemId);
+        if (dedicated) {
+          dedicated.origemDedicada.oculto = target.checked;
+          syncDedicatedPages(entry.page.id, entry.itemId);
+        }
+      }
+    }
+    renderClueOrganizer();
+    renderNavigation();
+    if (session.pageId === entry.page.id) openPage(entry.page.id);
+  }
+
+  function handleClueOrganizerClick(event) {
+    const addSessionButton = event.target.closest("[data-session-add]");
+    if (addSessionButton) {
+      try { addClueSession(); }
+      catch (error) { showNotice("SESSÃO NÃO CRIADA", error.message); }
+      return;
+    }
+    const addClueButton = event.target.closest("[data-clue-add]");
+    if (addClueButton) {
+      openClueEditor();
+      return;
+    }
+    const sessionButton = event.target.closest("[data-session-toggle]");
+    if (sessionButton) {
+      const record = config.SESSOES.find(item => item.nome === sessionButton.dataset.sessionToggle);
+      if (!record) return;
+      record.oculto = !record.oculto;
+      renderClueOrganizer();
+      renderNavigation();
+      return;
+    }
+    const editButton = event.target.closest("[data-clue-edit]");
+    if (!editButton) return;
+    const entry = clueRegistry.get(editButton.dataset.clueEdit);
+    if (!entry) return;
+    if (entry.kind === "PÁGINA") openClueEditor(entry.page);
+    else if (entry.kind === "HOTSPOT") {
+      const index = entry.page.hotspots.indexOf(entry.source);
+      if (index >= 0) {
+        session.imageSide = entry.source.lado || "frente";
+        openHotspotDialog({ x: Number(entry.source.x), y: Number(entry.source.y) }, entry.page, entry.source, index);
+      }
+    } else if (entry.kind === "PONTO") {
+      const index = entry.page.pontosInterativos.indexOf(entry.source);
+      if (index >= 0) openHotspotDialog(null, entry.page, entry.source, index, "pontosInterativos");
+    } else if (entry.kind === "BLOCO" && entry.source?.tipo === "log") {
+      const index = entry.page.blocos?.indexOf(entry.source) ?? -1;
+      if (index >= 0) openAudioEditor(entry.page, entry.source, index);
+    }
+  }
+
+  function calculateNpcDamage() {
+    const card = $("#damage-result");
+    const targetId = $("#damage-npc").value;
+    const raw = Number($("#damage-raw").value);
+    const type = $("#damage-type").value.trim();
+    const element = $("#damage-element").value;
+    const resistanceTest = $("#damage-resistance-test").checked;
+    const target = sessionManager.getParticipantes().find(person => person.id === targetId && person.isNPC);
+    if (!target || !Number.isFinite(raw) || raw < 0 || !type) {
+      pendingDamage = null;
+      $("#damage-apply").classList.add("hidden");
+      card.textContent = "Selecione um NPC, informe dano bruto não negativo e tipo de dano.";
+      return;
+    }
+    try {
+      const result = window.CRISTactics.calcularDanoFinal(target, raw, type, element, resistanceTest);
+      pendingDamage = { targetId, raw, type, element, resistanceTest };
+      const format = value => Number(value).toLocaleString("pt-BR", { maximumFractionDigits: 2 });
+      const relation = result.interacaoElemental;
+      const elementalLine = relation.relacao === "opressao"
+        ? `OPRESSÃO ELEMENTAL // ${escapeHtml(relation.elementoAtaque)} > ${escapeHtml(relation.elementoAlvo)} · DANO ×2`
+        : relation.relacao === "oprimido"
+          ? `ATAQUE OPRIMIDO // ${escapeHtml(relation.elementoAtaque)} < ${escapeHtml(relation.elementoAlvo)} · SEM BÔNUS DE DANO`
+          : element ? `SEM VANTAGEM ELEMENTAL // ${escapeHtml(relation.elementoAtaque)} vs ${escapeHtml(relation.elementoAlvo || "alvo sem elemento")}` : "SEM ELEMENTO DE ORIGEM";
+      const multiplierLine = `${result.vulneravel ? " ×2 (VULNERABILIDADE)" : ""}${relation.multiplicaDano ? " ×2 (ELEMENTAL)" : ""}`;
+      const resistanceLine = result.penalidadeResistenciaD20 ? `<br>TESTE DE RESISTÊNCIA DO ALVO ${result.penalidadeResistenciaD20}d20` : "";
+      card.innerHTML = `<b>DANO FINAL // ${escapeHtml(result.alvo)}</b><div class="balance-stats">BRUTO ${format(result.danoBruto)} · RD ${format(result.rd)} · RESIST. ${format(result.resistenciaTipo)}<br>${result.imune ? "IMUNIDADE // DANO ZERADO" : `APÓS REDUÇÕES ${format(result.danoAposReducoes)}${multiplierLine}`}<br>${elementalLine}${resistanceLine}<br>DANO REAL ${format(result.danoFinal)} · PV ${format(result.pvAtual)} → ${format(result.pvDepois)}</div><small>${escapeHtml(result.regra)}</small>`;
+      $("#damage-apply").classList.toggle("hidden", result.danoFinal <= 0 || result.pvAtual <= 0);
+    } catch (error) {
+      pendingDamage = null;
+      $("#damage-apply").classList.add("hidden");
+      card.textContent = error.message;
+    }
+  }
+
+  function clearPendingDamage() {
+    pendingDamage = null;
+    $("#damage-apply").classList.add("hidden");
+  }
+
+  function applyNpcDamage() {
+    const card = $("#damage-result");
+    if (!pendingDamage) return;
+    const target = sessionManager.getParticipantes().find(person => person.id === pendingDamage.targetId && person.isNPC);
+    if (!target) {
+      card.textContent = "O alvo não está mais ativo na sessão. Recalcule o dano.";
+      pendingDamage = null;
+      $("#damage-apply").classList.add("hidden");
+      return;
+    }
+    try {
+      const result = window.CRISTactics.calcularDanoFinal(target, pendingDamage.raw, pendingDamage.type, pendingDamage.element, pendingDamage.resistanceTest);
+      sessionManager.atualizar(target.id, { pvAtual: result.pvDepois });
+      card.innerHTML = `<b>DANO APLICADO // ${escapeHtml(result.alvo)}</b><div class="balance-stats">DANO REAL ${result.danoFinal} · PV ${result.pvAtual} → ${result.pvDepois}</div>`;
+      pendingDamage = null;
+      $("#damage-apply").classList.add("hidden");
+    } catch (error) {
+      card.textContent = `Não foi possível aplicar o dano: ${error.message}`;
+    }
+  }
+
+  function renderTacticCard() {
+    const card = $("#tactic-card");
+    const participants = sessionManager.getParticipantes();
+    const enemies = participants.filter(person => person.ativo && person.lado === "ameaca");
+    const allies = participants.filter(person => person.ativo && person.lado === "grupo");
+    const enemy = enemies.find(person => person.id === $("#tactical-enemy").value);
+    if (!enemy) {
+      card.textContent = "ADICIONE UMA AMEAÇA AO LADO INIMIGO PARA GERAR UMA SUGESTÃO.";
+      return;
+    }
+    try {
+      const suggestion = window.CRISTactics.gerarSugestaoTatica(enemy, enemies, allies, {
+        situacao: $("#scene-context").value,
+        objetivo: $("#scene-objective").value.trim(),
+        objetivoNome: $("#scene-objective").value.trim() || undefined,
+        luzApagada: $("#scene-dark").checked
+      });
+      card.innerHTML = `<div class="tactic-posture">${escapeHtml(suggestion.posturaAtual)}</div><div><span>ALVO RECOMENDADO</span><b>${escapeHtml(suggestion.alvoRecomendado)}</b></div><div><span>AÇÃO SUGERIDA</span><p>${escapeHtml(suggestion.acaoSugerida)}</p></div><small>${escapeHtml(suggestion.disparidadeNumerica)} // ${escapeHtml(suggestion.lembrete)}</small>`;
+    } catch (error) {
+      card.textContent = error.message;
+    }
+  }
+
+  function parseCurrentMax(value) {
+    const parts = String(value || "").split("/");
+    const current = Number(parts[0]) || 0;
+    const max = Number(parts[1]) || current;
+    return { current, max };
+  }
+
+  function addParticipant(event) {
+    event.preventDefault();
+    const message = $("#participant-message");
+    const form = event.currentTarget;
+    const data = new FormData(form);
+    const name = String(data.get("nome") || "").trim();
+    const type = String(data.get("tipoEntidade") || "jogador");
+    const side = String(data.get("lado") || "grupo");
+    const idBase = name.toLocaleLowerCase("pt-BR").normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "participante";
+    const ids = new Set(sessionManager.getParticipantes().map(person => person.id));
+    let id = idBase;
+    for (let suffix = 2; ids.has(id); suffix += 1) id = `${idBase}-${suffix}`;
+    const pv = parseCurrentMax($("#participant-pv").value);
+    const pe = parseCurrentMax($("#participant-pe").value);
+    const san = parseCurrentMax($("#participant-san").value);
+    try {
+      sessionManager.adicionar({
+        id, nome: name, tipoEntidade: type, lado, isNPC: $("#participant-is-npc").checked || type !== "jogador",
+        nex: Number($("#participant-nex").value), vd: Number($("#participant-vd").value),
+        defesa: Number($("#participant-defense").value), iniciativa: Number(data.get("iniciativa")) || 0,
+        pvAtual: pv.current, pvMax: pv.max, peAtual: pe.current, peMax: pe.max,
+        sanAtual: san.current, sanMax: san.max, elemento: $("#participant-element").value.trim(),
+        motivacao: $("#participant-motivation").value.trim(), temperamento: $("#participant-temperament").value.trim(),
+        descricao: $("#participant-description").value.trim(),
+        atributos: parseJsonValue($("#participant-attributes").value, "Atributos", {}),
+        pericias: parseJsonValue($("#participant-skills").value, "Perícias", []),
+        ataques: parseJsonValue($("#participant-attacks").value, "Ataques", []),
+        habilidades: parseJsonValue($("#participant-abilities").value, "Habilidades", []),
+        mochila: parseOfficialInventory($("#participant-inventory").value),
+        rd: Number($("#participant-rd").value),
+        resistencias: parseResistanceMap($("#participant-resistances").value),
+        vulnerabilidades: parseDamageTypes($("#participant-vulnerabilities").value),
+        imunidades: parseDamageTypes($("#participant-immunities").value)
+      });
+      form.reset();
+      $("#participant-nex").value = "0";
+      $("#participant-vd").value = "0";
+      $("#participant-defense").value = "10";
+      message.textContent = "PARTICIPANTE ADICIONADO À CENA.";
+      $("#participant-dialog").close();
+      beep(720);
+    } catch (error) {
+      message.textContent = error.message;
+      beep(180, 0.12);
+    }
+  }
+
+  function init() {
+    syncSessionRecordsFromPages();
+    $("#username").innerHTML = `<option value="">SELECIONE SEU IDENTIFICADOR</option>${config.USUARIOS_PERMITIDOS.map(user => `<option value="${escapeHtml(user)}">${escapeHtml(user)}</option>`).join("")}`;
+    $("#official-item-list").innerHTML = window.CRISItensOficiais.ITENS.map(item => `<option value="${escapeHtml(item.nome)}"></option>`).join("");
+    renderTacticalPanel();
+    renderRaidPanel();
+    renderNpcResponseHistory();
+    let participantSignature = JSON.stringify(sessionManager.getParticipantes().map(person => [person.id, person.lado, person.ativo]));
+    sessionManager.subscribe(participants => {
+      renderTacticalPanel();
+      renderBalanceCard();
+      if (pendingCreatureBalance) {
+        pendingCreatureBalance = null;
+        $("#creature-balance-apply").classList.add("hidden");
+        $("#creature-balance-result").textContent = "A cena mudou. Calcule novamente para aplicar uma sugestão atualizada.";
+      }
+      const signature = JSON.stringify(participants.map(person => [person.id, person.lado, person.ativo]));
+      if (signature !== participantSignature && pages.find(page => page.id === session.pageId)?.tipo === "mapa_3d") openPage(session.pageId);
+      participantSignature = signature;
+    });
+    $("#username").addEventListener("change", () => {
+      const isMaster = $("#username").value.trim() === "Mestre";
+      $("#password-wrap").classList.toggle("hidden", !isMaster);
+      $("#password").required = isMaster;
+    });
+    $("#login-form").onsubmit = event => {
+      event.preventDefault();
+      const username = $("#username").value.trim();
+      const message = $("#login-message");
+      if (!config.USUARIOS_PERMITIDOS.includes(username)) {
+        message.textContent = "IDENTIFICAÇÃO NÃO AUTORIZADA.";
+        beep(180, 0.12);
+        return;
+      }
+      if (username === "Mestre" && $("#password").value !== config.SENHA_MESTRE) {
+        message.textContent = "CHAVE INCORRETA. ACESSO NEGADO.";
+        beep(180, 0.12);
+        return;
+      }
+      session.user = username;
+      session.master = username === "Mestre";
+      $("#login-screen").classList.add("hidden");
+      $("#terminal").classList.remove("hidden");
+      $("#current-user").textContent = `// ${username.toUpperCase()}`;
+      $("#status-user").textContent = `OPERADOR: ${username.toUpperCase()}`;
+      $("#master-mode").classList.toggle("hidden", !session.master);
+      renderAgents();
+      renderTacticalPanel();
+      renderNavigation();
+      openPage(pages.find(page => page.id === config.PAGINA_PADRAO)?.id || pages[0].id);
+      beep(740);
+    };
+    $("#master-mode").onclick = () => {
+      session.dev = !session.dev;
+      session.builder = false;
+      $("#master-mode").classList.toggle("active", session.dev);
+      $("#session-panel").classList.toggle("hidden", !session.dev);
+      renderAgents();
+      renderTacticalPanel();
+      if (session.dev) {
+        renderProtocolEditor();
+        renderClueOrganizer();
+      }
+      if (session.pageId) openPage(session.pageId);
+    };
+    $("#logout").onclick = () => {
+      session.user = null; session.master = false; session.dev = false;
+      session.builder = false;
+      pendingCrisProfile = null;
+      document.body.classList.remove("dedicated-focus", "tactical-focus", "model-focus");
+      $("#cris-public-import").classList.add("hidden");
+      $("#session-panel").classList.add("hidden");
+      $("#terminal").classList.add("hidden");
+      $("#login-screen").classList.remove("hidden");
+      $("#login-form").reset();
+      $("#password-wrap").classList.add("hidden");
+      $("#password").required = false;
+      $("#login-message").textContent = "";
+    };
+    $("#home-link").onclick = event => { event.preventDefault(); openPage(config.PAGINA_PADRAO); };
+    $("#sync-open").onclick = () => {
+      $("#sync-message").textContent = "";
+      $("#cris-public-import").classList.toggle("hidden", !session.master);
+      $("#cris-profile-message").textContent = "";
+      $("#cris-profile-preview").classList.add("hidden");
+      $("#cris-profile-apply").classList.add("hidden");
+      $("#cris-profile-url").value = "";
+      pendingCrisProfile = null;
+      renderCrisImportTargets();
+      $("#sync-dialog").showModal();
+    };
+    $("#cris-profile-read").onclick = readCrisPublicProfile;
+    $("#cris-profile-url").addEventListener("input", () => {
+      pendingCrisProfile = null;
+      $("#cris-profile-preview").classList.add("hidden");
+      $("#cris-profile-apply").classList.add("hidden");
+      $("#cris-profile-message").textContent = "";
+      renderCrisImportTargets();
+    });
+    $("#cris-profile-apply").onclick = () => {
+      try {
+        applyCrisPublicProfile();
+      } catch (error) {
+        $("#cris-profile-message").textContent = error.message;
+        beep(180, 0.12);
+      }
+    };
+    $("#sync-import").onclick = () => {
+      const message = $("#sync-message");
+      try {
+        validateAndImport(JSON.parse($("#sync-json").value));
+        message.textContent = "SINCRONIZAÇÃO CONCLUÍDA.";
+        beep(780);
+      } catch (error) {
+        message.textContent = error.message;
+        beep(180, 0.12);
+      }
+    };
+    $("#sync-copy-example").onclick = () => {
+      $("#sync-json").value = JSON.stringify({ agentes: agents.map(agent => ({ id: agent.id, pv: agent.pv, pe: agent.pe, san: agent.san, condicoes: agent.condicoes, inventario: agent.inventario, pesoAtual: agent.pesoAtual, fichaUrl: agent.fichaUrl })) }, null, 2);
+    };
+    $("#participant-add-open").onclick = () => {
+      $("#participant-message").textContent = "";
+      $("#participant-dialog").showModal();
+    };
+    $("#participant-form").onsubmit = addParticipant;
+    $("#image-edit-form").onsubmit = saveImageEdit;
+    $("#image-edit-dialog .close-button").onclick = () => { pendingImagePage = null; };
+    $("#audio-edit-form").onsubmit = saveAudioEdit;
+    $("#audio-edit-dialog .close-button").onclick = () => { pendingAudioEdit = null; };
+    $("#image-sides-form").onsubmit = saveImageSides;
+    $("#image-sides-dialog .close-button").onclick = () => { pendingImagePage = null; };
+    $("#image-transcript-form").onsubmit = saveImageTranscript;
+    $("#image-transcript-dialog .close-button").onclick = () => { pendingImagePage = null; };
+    $("#clue-create-dialog .close-button").onclick = () => { pendingClueEdit = null; };
+    $("#clue-add").onclick = () => openClueEditor();
+    $("#session-add").onclick = () => {
+      try { addClueSession(); }
+      catch (error) { showNotice("SESSÃO NÃO CRIADA", error.message); }
+    };
+    $("#clue-organizer").onclick = handleClueOrganizerClick;
+    $("#clue-create-type").onchange = syncClueCreateFields;
+    $("#clue-create-form").onsubmit = saveClue;
+    $("#protocol-save").onclick = () => {
+      const titulo = $("#protocol-title").value.trim();
+      const texto = $("#protocol-text").value.trim();
+      if (!titulo || !texto) {
+        $("#protocol-message").textContent = "INFORME TÍTULO E MENSAGEM PARA SALVAR.";
+        return;
+      }
+      try {
+        config.PROTOCOLO_ATIVO = { titulo, texto };
+        localStorage.setItem(storageKeys.protocol, JSON.stringify(config.PROTOCOLO_ATIVO));
+        $("#protocol-message").textContent = "PROTOCOLO SALVO NESTE NAVEGADOR.";
+        if (session.pageId) openPage(session.pageId);
+      } catch (error) {
+        $("#protocol-message").textContent = `FALHA AO SALVAR: ${error.message}`;
+      }
+    };
+    $("#clue-organizer").onchange = updateClueMetadata;
+    $("#participant-list").onclick = event => {
+      const button = event.target.closest("[data-remove-participant]");
+      if (!button) return;
+      sessionManager.remover(button.dataset.removeParticipant);
+      beep(430);
+    };
+    $("#participant-list").onchange = event => {
+      const target = event.target;
+      const id = target.dataset.sheetId;
+      if (!id) return;
+      try {
+        const changes = {};
+        if (target.dataset.sheetActive !== undefined) changes.ativo = target.checked;
+        else if (target.dataset.sheetNumber) {
+          const value = Number(target.value);
+          const field = target.dataset.sheetField;
+          if (!Number.isFinite(value) || (field !== "iniciativa" && value < 0)) throw new TypeError("Informe um número válido e não negativo (exceto para iniciativa).");
+          changes[field] = value;
+        } else if (target.dataset.sheetField) changes[target.dataset.sheetField] = target.value.trim();
+        else if (target.dataset.sheetJson) changes[target.dataset.sheetJson] = parseJsonValue(target.value, target.dataset.sheetJson, target.dataset.sheetJson === "atributos" ? {} : []);
+        else if (target.dataset.sheetInventory !== undefined) changes.mochila = parseOfficialInventory(target.value);
+        else if (target.dataset.sheetDefense === "resistencias") changes.resistencias = parseResistanceMap(target.value);
+        else if (target.dataset.sheetDefense === "vulnerabilidades") changes.vulnerabilidades = parseDamageTypes(target.value);
+        else if (target.dataset.sheetDefense === "imunidades") changes.imunidades = parseDamageTypes(target.value);
+        else return;
+        changes.fichaPersonalizada = true;
+        target.setCustomValidity("");
+        sessionManager.atualizar(id, changes);
+      } catch (error) {
+        target.setCustomValidity(error.message);
+        target.reportValidity();
+      }
+    };
+    $("#calculate-balance").onclick = renderBalanceCard;
+    $("#threat-level").onchange = () => { renderBalanceCard(); invalidateCreatureBalance(); };
+    $("#enemy-count").onchange = () => { renderBalanceCard(); invalidateCreatureBalance(); };
+    $("#balance-creature").onclick = calculateCreatureBalance;
+    $("#creature-balance-apply").onclick = applyCreatureBalance;
+    $("#balance-target").onchange = () => {
+      invalidateCreatureBalance();
+    };
+    $("#suggest-tactic").onclick = renderTacticCard;
+    $("#damage-calculate").onclick = calculateNpcDamage;
+    $("#damage-apply").onclick = applyNpcDamage;
+    $("#damage-npc").onchange = clearPendingDamage;
+    $("#damage-raw").oninput = clearPendingDamage;
+    $("#damage-type").oninput = clearPendingDamage;
+    $("#damage-element").onchange = clearPendingDamage;
+    $("#damage-resistance-test").onchange = clearPendingDamage;
+    $("#npc-response-generate").onclick = generateNpcResponse;
+    $("#npc-response-card").onclick = event => {
+      const button = event.target.closest("[data-npc-outcome]");
+      if (button) recordNpcOutcome(button.dataset.npcOutcome);
+    };
+    $("#raid-add-form").onsubmit = addRaidNpc;
+    $("#raid-location").onchange = () => {
+      raidPlan.local = $("#raid-location").value.trim();
+      try { saveRaidPlan(); }
+      catch (error) { $("#raid-result").textContent = `Falha ao salvar o local da raid: ${error.message}`; }
+    };
+    $("#raid-difficulty").onchange = () => {
+      raidPlan.dificuldade = $("#raid-difficulty").value;
+      try { saveRaidPlan(); }
+      catch (error) { $("#raid-result").textContent = `Falha ao salvar a dificuldade: ${error.message}`; }
+    };
+    $("#raid-roster").onchange = event => {
+      const target = event.target;
+      const npc = raidPlan.npcs.find(item => item.id === (target.dataset.raidSelected || target.dataset.raidNex));
+      if (!npc) return;
+      if (target.dataset.raidSelected) npc.enviado = target.checked;
+      if (target.dataset.raidNex) {
+        const nex = Number(target.value);
+        if (!Number.isInteger(nex) || nex < 0 || nex > 100) {
+          target.setCustomValidity("O NEX precisa ser inteiro entre 0 e 100.");
+          target.reportValidity();
+          return;
+        }
+        target.setCustomValidity("");
+        npc.nex = nex;
+      }
+      try { saveRaidPlan(); }
+      catch (error) { $("#raid-result").textContent = `Falha ao salvar a equipe da raid: ${error.message}`; }
+    };
+    $("#raid-roster").onclick = event => {
+      const button = event.target.closest("[data-raid-remove]");
+      if (!button) return;
+      raidPlan.npcs = raidPlan.npcs.filter(npc => npc.id !== button.dataset.raidRemove);
+      renderRaidPanel();
+      try {
+        saveRaidPlan();
+      } catch (error) {
+        $("#raid-result").textContent = `Falha ao remover NPC da raid: ${error.message}`;
+      }
+    };
+    $("#raid-calculate").onclick = evaluateRaid;
+    $("#sound-toggle").onclick = () => {
+      audio.enabled = !audio.enabled;
+      localStorage.setItem(storageKeys.sound, String(audio.enabled));
+      $("#sound-toggle").classList.toggle("muted", !audio.enabled);
+      if (audio.enabled) beep();
+    };
+    $("#sound-toggle").classList.toggle("muted", !audio.enabled);
+    $("#hotspot-action").onchange = syncHotspotFields;
+    $("#hotspot-form").onsubmit = saveHotspot;
+    window.addEventListener("message", event => {
+      const iframe = $("#page-content .site-clue-frame");
+      const currentPage = pages.find(page => page.id === session.pageId);
+      if (!iframe || event.source !== iframe.contentWindow ||
+          event.data?.type !== "cris:puzzle-solved" ||
+          currentPage?.tipo !== "site_investigativo") return;
+      if (!currentPage.paginaAoResolver) {
+        showNotice("PUZZLE RESOLVIDO", "O Mestre ainda não configurou a pista de destino deste site.");
+        return;
+      }
+      requestPage(currentPage.paginaAoResolver);
+    });
+    window.addEventListener("storage", event => {
+      if (event.key === storageKeys.status) { agents = loadAgents(); renderAgents(); }
+      if (event.key === storageKeys.protocol) {
+        loadSavedProtocol();
+        if (session.pageId === config.PAGINA_PADRAO) openPage(session.pageId);
+        if (session.master && session.dev) renderProtocolEditor();
+      }
+      if (event.key === revealStorageKey) {
+        revealedContent.clear();
+        loadRevealedContent().forEach(key => revealedContent.add(key));
+        if (session.pageId) openPage(session.pageId);
+        renderAgents();
+      }
+      if (session.pageId && event.key === `cris-map-positions-${session.pageId}` && pages.find(page => page.id === session.pageId)?.tipo === "mapa_3d") openPage(session.pageId);
+    });
+    setInterval(() => { $("#clock").textContent = new Date().toLocaleTimeString("pt-BR", { hour12: false }); }, 1000);
+  }
+
+  init();
+})();

@@ -1,0 +1,15 @@
+{
+  // Troque ALLOWED_ORIGIN pela origem exata do seu GitHub Pages ou domínio próprio.
+  // Exemplo: o projeto https://seu-usuario.github.io/nome-do-repo usa a origem https://seu-usuario.github.io.
+  "name": "cris-campaign-proxy",
+  "main": "worker.mjs",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": true,
+  "vars": {
+    "ALLOWED_ORIGIN": "https://seu-usuario.github.io",
+    // Apenas hosts HTTPS listados podem fornecer mídia. Separe domínios por vírgula.
+    "ALLOWED_ASSET_HOSTS": "images.unsplash.com,modelviewer.dev,storage.googleapis.com,firebasestorage.googleapis.com",
+    // Limite máximo por arquivo, em bytes (64 MiB).
+    "ASSET_MAX_BYTES": "67108864"
+  }
+}
