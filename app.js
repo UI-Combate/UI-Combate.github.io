@@ -1,10 +1,74 @@
-(() => {
+(async () => {
   "use strict";
 
-  const config = window.CRIS_CONFIG;
+  let config = window.CRIS_CONFIG;
   if (!config || !Array.isArray(config.PAGINAS) || !Array.isArray(config.USUARIOS_PERMITIDOS)) {
     throw new Error("Configuração C.R.I.S. inválida. Verifique config.js.");
   }
+  const campaignSync = {
+    base: "", token: "", socket: null, error: "", reconnectTimer: null,
+    autoPublishTimer: null, applyingRemote: false, loaded: false, ready: false,
+    lastTokenBroadcastAt: 0
+  };
+  const LIVE_TOKEN_BROADCAST_INTERVAL_MS = 100;
+  const storageKeys = { status: "cris-agent-status-v1", sound: "cris-sound-enabled", protocol: "cris-home-protocol-v1" };
+  if (String(config.CRIS_API_PROXY_URL || "").trim()) {
+    try {
+      campaignSync.base = window.CRISImport.normalizeProxyBase(config.CRIS_API_PROXY_URL);
+      const response = await fetch(`${campaignSync.base}/api/campaign`, {
+        headers: { Accept: "application/json" },
+        credentials: "omit"
+      });
+      if (response.ok) {
+        const result = await response.json();
+        if (!result.campaign || typeof result.campaign !== "object") throw new Error("O Worker retornou uma campanha inválida.");
+        Object.keys(config).forEach(key => delete config[key]);
+        Object.assign(config, result.campaign, { CRIS_API_PROXY_URL: campaignSync.base });
+        if (!Array.isArray(config.PAGINAS) || !Array.isArray(config.AGENTES) ||
+            !Array.isArray(config.USUARIOS_PERMITIDOS) || !config.USUARIOS_PERMITIDOS.includes("Mestre")) {
+          throw new Error("A campanha publicada não contém uma configuração válida.");
+        }
+        campaignSync.loaded = true;
+        localStorage.setItem(storageKeys.status, JSON.stringify(Object.fromEntries(config.AGENTES.map(agent => [agent.id, agent]))));
+      } else if (response.status !== 404) {
+        const result = await response.json().catch(() => ({}));
+        throw new Error(result.error || `O Worker respondeu com HTTP ${response.status}.`);
+      }
+    } catch (error) {
+      campaignSync.error = `Não foi possível carregar a campanha publicada: ${error.message}`;
+      console.error(campaignSync.error);
+    }
+  }
+
+  const configProxyCache = new WeakMap();
+  const configProxyTargets = new WeakMap();
+  function makeReactiveConfig(value) {
+    if (!value || typeof value !== "object" || (!Array.isArray(value) && Object.getPrototypeOf(value) !== Object.prototype)) return value;
+    if (configProxyCache.has(value)) return configProxyCache.get(value);
+    const proxy = new Proxy(value, {
+      get(target, property, receiver) {
+        return makeReactiveConfig(Reflect.get(target, property, receiver));
+      },
+      set(target, property, nextValue) {
+        const rawValue = configProxyTargets.get(nextValue) || nextValue;
+        const changed = !Object.is(target[property], rawValue);
+        const result = Reflect.set(target, property, rawValue, target);
+        if (result && changed) scheduleCampaignPublish();
+        return result;
+      },
+      deleteProperty(target, property) {
+        if (!Object.prototype.hasOwnProperty.call(target, property)) return true;
+        const result = Reflect.deleteProperty(target, property);
+        if (result) scheduleCampaignPublish();
+        return result;
+      }
+    });
+    configProxyCache.set(value, proxy);
+    configProxyTargets.set(proxy, value);
+    return proxy;
+  }
+  config = makeReactiveConfig(config);
+  window.CRIS_CONFIG = config;
 
   const $ = (selector, root = document) => root.querySelector(selector);
   const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
@@ -12,7 +76,6 @@
   config.SESSOES = Array.isArray(config.SESSOES) ? config.SESSOES.map(item =>
     typeof item === "string" ? { id: `sessao-${item}`, nome: item, oculto: false } : item
   ).filter(item => item && typeof item.nome === "string") : [];
-  const storageKeys = { status: "cris-agent-status-v1", sound: "cris-sound-enabled", protocol: "cris-home-protocol-v1" };
   const revealStorageKey = "cris-revealed-content-v1";
   const raidStorageKey = "cris-raid-plan-v1";
   const npcHistoryStorageKey = "cris-npc-response-history-v1";
@@ -27,8 +90,10 @@
   let currentNpcProposal = null;
   let pendingDamage = null;
   let pendingClueEdit = null;
+  let pendingClueDelete = null;
   const dedicatedSources = new Map();
   const clueRegistry = new Map();
+  const liveTokenPositions = new Map();
   let pendingHotspot = null;
   let pendingImagePage = null;
   let pendingCreatureBalance = null;
@@ -61,6 +126,7 @@
       const state = Object.fromEntries(nextAgents.map(agent => [agent.id, agent]));
       localStorage.setItem(storageKeys.status, JSON.stringify(state));
       agents = nextAgents;
+      if (session.master && campaignSync.token) config.AGENTES = nextAgents.map(agent => ({ ...agent }));
       renderAgents();
       const currentParticipants = sessionManager.getParticipantes();
       const syncedParticipants = currentParticipants.map(participant => {
@@ -96,6 +162,10 @@
   }));
   function loadAgents() { return statusService.load(); }
   function loadSavedProtocol() {
+    if (campaignSync.loaded) {
+      config.PROTOCOLO_ATIVO ||= { titulo: "PROTOCOLO ATIVO", texto: "" };
+      return;
+    }
     try {
       const saved = JSON.parse(localStorage.getItem(storageKeys.protocol) || "null");
       if (saved && typeof saved.titulo === "string" && typeof saved.texto === "string") config.PROTOCOLO_ATIVO = saved;
@@ -154,6 +224,47 @@
   function secretKey(pageId, itemId) { return `${pageId}::${itemId}`; }
   function isSecretRevealed(pageId, itemId) { return revealedContent.has(secretKey(pageId, itemId)); }
   function canManageSecrets() { return session.master && session.dev; }
+  function scheduleCampaignPublish() {
+    if (!campaignSync.ready || !session.master || !campaignSync.token || campaignSync.applyingRemote) return;
+    clearTimeout(campaignSync.autoPublishTimer);
+    setCampaignSyncMessage("ALTERAÇÕES DETECTADAS. SALVANDO PARA OS JOGADORES...");
+    campaignSync.autoPublishTimer = setTimeout(async () => {
+      try {
+        await publishCampaign();
+      } catch (error) {
+        setCampaignSyncMessage(`FALHA NO SALVAMENTO AUTOMÁTICO: ${error.message}`);
+      }
+    }, 700);
+  }
+  function broadcastLiveTokenPosition(pageId, participantId, x, z, force = false) {
+    const socket = campaignSync.socket;
+    if (!session.master || !session.dev || !campaignSync.token || socket?.readyState !== 1) return;
+    const now = performance.now();
+    if (!force && now - campaignSync.lastTokenBroadcastAt < LIVE_TOKEN_BROADCAST_INTERVAL_MS) return;
+    campaignSync.lastTokenBroadcastAt = now;
+    try {
+      socket.send(JSON.stringify({ type: "token-position", pageId, participantId, x, z }));
+    } catch (error) {
+      console.warn("Não foi possível transmitir a posição temporária do token.", error);
+    }
+  }
+  function applyLiveTokenPosition(message) {
+    if (message.pageId !== session.pageId || typeof message.participantId !== "string" ||
+        !Number.isFinite(message.x) || !Number.isFinite(message.z)) return;
+    if (!liveTokenPositions.has(message.pageId)) liveTokenPositions.set(message.pageId, new Map());
+    liveTokenPositions.get(message.pageId).set(message.participantId, { x: message.x, z: message.z });
+    if (mapRuntime?.pageId === message.pageId && mapRuntime.updateTokenPosition) {
+      mapRuntime.updateTokenPosition(message.participantId, message.x, message.z);
+      liveTokenPositions.get(message.pageId).delete(message.participantId);
+    }
+  }
+  function applyQueuedLiveTokenPositions(pageId) {
+    const queued = liveTokenPositions.get(pageId);
+    if (!queued || mapRuntime?.pageId !== pageId || !mapRuntime.updateTokenPosition) return;
+    queued.forEach((position, participantId) =>
+      mapRuntime.updateTokenPosition(participantId, position.x, position.z));
+    liveTokenPositions.delete(pageId);
+  }
   function sessionBadge(label) { return label ? `<span class="session-tag">SESSÃO // ${escapeHtml(label)}</span>` : ""; }
   function slugify(value) {
     return String(value || "").toLocaleLowerCase("pt-BR").normalize("NFD")
@@ -259,7 +370,7 @@
     session.builder = false;
     renderNavigation();
     openPage(id);
-    showNotice("PÁGINA DEDICADA", "Página criada para esta pista. Use EXPORTAR CONFIG.JS no modo DEV para salvar a alteração.");
+    showNotice("PÁGINA DEDICADA", "Página criada. O salvamento automático enviará a alteração aos jogadores.");
   }
   function escapeHtml(value = "") {
     return String(value).replace(/[&<>"']/g, char => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[char]));
@@ -797,6 +908,7 @@
     $("#phone-reset").onclick = reset;
   }
   async function setupMap3D(page) {
+    liveTokenPositions.delete(page.id);
     const mount = $("#map3d-view");
     const grade = page.grade || {};
     const gridWidth = Math.max(4, Number(grade.largura) || 14);
@@ -813,8 +925,10 @@
       baseTokens.push({ participanteId: person.id, x: (index % 5) - 2, z: Math.floor(index / 5) - 1, cor: person.lado === "ameaca" ? "#bd695d" : "#79b58a", luzRaio: 0.8 });
     });
     let savedPositions = {};
-    try { savedPositions = JSON.parse(localStorage.getItem(`cris-map-positions-${page.id}`) || "{}"); }
-    catch (error) { console.warn("Posições salvas do mapa são inválidas; usando a configuração.", error); }
+    if (!campaignSync.loaded) {
+      try { savedPositions = JSON.parse(localStorage.getItem(`cris-map-positions-${page.id}`) || "{}"); }
+      catch (error) { console.warn("Posições salvas do mapa são inválidas; usando a configuração.", error); }
+    }
     const tokens = baseTokens.map(token => ({ ...token, ...(savedPositions[token.participanteId] || {}) }));
     const tokenInfo = tokens.map(token => ({
       ...token,
@@ -837,6 +951,12 @@
         else page.tokens.push({ participanteId: token.participanteId, x: token.x, z: token.z, cor: token.cor, luzRaio: token.luzRaio });
       });
     }
+    function updateRuntimeTokenPosition(participantId, x, z) {
+      const token = tokenInfo.find(item => item.participanteId === participantId);
+      if (!token) return;
+      token.x = x;
+      token.z = z;
+    }
 
     function showDistance(squares) {
       const meters = squares * 1.5;
@@ -848,6 +968,7 @@
       if (!mount.isConnected) return;
       mount.innerHTML = `<div class="map3d-fallback" style="--map-columns:${gridWidth}"><div class="fallback-grid">${tokenInfo.map(token => `<button class="fallback-token" data-map-token="${escapeHtml(token.participanteId)}" style="--token-color:${escapeHtml(token.cor || "#86ad8b")};left:${Math.max(3, Math.min(97, 50 + token.x / gridWidth * 100))}%;top:${Math.max(3, Math.min(97, 50 + token.z / gridDepth * 100))}%" title="${escapeHtml(token.participant.nome)}">${escapeHtml(token.participant.nome)}</button>`).join("")}</div><div class="map3d-fallback-note">GRADE 2D // Three.js indisponível: ${escapeHtml(reason)}${canMove ? " // arraste tokens para posicionar" : ""}</div></div>`;
       let activeToken = null;
+      let dragStartPosition = null;
       let measureStart = null;
       const gridPoint = event => {
         const rect = mount.getBoundingClientRect();
@@ -866,7 +987,13 @@
         }
         if (!canMove) return;
         activeToken = event.target.closest("[data-map-token]");
-        if (activeToken) { mount.setPointerCapture(event.pointerId); event.preventDefault(); }
+        if (activeToken) {
+          const token = tokenInfo.find(item => item.participanteId === activeToken.dataset.mapToken);
+          dragStartPosition = token ? { x: token.x, z: token.z } : null;
+          campaignSync.lastTokenBroadcastAt = 0;
+          mount.setPointerCapture(event.pointerId);
+          event.preventDefault();
+        }
       };
       mount.onpointermove = event => {
         if (measureStart) {
@@ -878,6 +1005,9 @@
         const rect = mount.getBoundingClientRect();
         activeToken.style.left = `${100 * (event.clientX - rect.left) / rect.width}%`;
         activeToken.style.top = `${100 * (event.clientY - rect.top) / rect.height}%`;
+        const point = gridPoint(event);
+        broadcastLiveTokenPosition(page.id, activeToken.dataset.mapToken,
+          Number(point.x.toFixed(2)), Number(point.z.toFixed(2)));
       };
       mount.onpointerup = event => {
         if (measureStart) {
@@ -891,15 +1021,48 @@
         const rect = mount.getBoundingClientRect();
         token.x = ((event.clientX - rect.left) / rect.width - 0.5) * gridWidth;
         token.z = ((event.clientY - rect.top) / rect.height - 0.5) * gridDepth;
+        token.x = Number(token.x.toFixed(2));
+        token.z = Number(token.z.toFixed(2));
+        broadcastLiveTokenPosition(page.id, token.participanteId, token.x, token.z, true);
         activeToken = null;
+        dragStartPosition = null;
         saveTokenPositions();
       };
-      mount.onpointercancel = () => { measureStart = null; activeToken = null; };
+      mount.onpointercancel = () => {
+        if (activeToken && dragStartPosition) {
+          activeToken.style.left = `${Math.max(3, Math.min(97, 50 + dragStartPosition.x / gridWidth * 100))}%`;
+          activeToken.style.top = `${Math.max(3, Math.min(97, 50 + dragStartPosition.z / gridDepth * 100))}%`;
+          broadcastLiveTokenPosition(page.id, activeToken.dataset.mapToken,
+            dragStartPosition.x, dragStartPosition.z, true);
+        }
+        measureStart = null;
+        activeToken = null;
+        dragStartPosition = null;
+      };
       mount.onclick = event => {
         if (event.ctrlKey || !session.master || !session.dev || !session.mapPlacingLight || event.target.closest("[data-map-token]")) return;
         const rect = mount.getBoundingClientRect();
         addMapLight(page, ((event.clientX - rect.left) / rect.width - 0.5) * gridWidth, ((event.clientY - rect.top) / rect.height - 0.5) * gridDepth);
       };
+      mapRuntime = {
+        pageId: page.id,
+        updateTokenPosition(participantId, x, z) {
+          updateRuntimeTokenPosition(participantId, x, z);
+          const element = $$(".fallback-token", mount).find(item => item.dataset.mapToken === participantId);
+          if (element) {
+            element.style.left = `${Math.max(3, Math.min(97, 50 + x / gridWidth * 100))}%`;
+            element.style.top = `${Math.max(3, Math.min(97, 50 + z / gridDepth * 100))}%`;
+          }
+        },
+        dispose() {
+          mount.onpointerdown = null;
+          mount.onpointermove = null;
+          mount.onpointerup = null;
+          mount.onpointercancel = null;
+          mount.onclick = null;
+        }
+      };
+      applyQueuedLiveTokenPositions(page.id);
     }
 
     try {
@@ -1322,6 +1485,7 @@
       });
 
       let dragged = null;
+      let draggedStartPosition = null;
       let measureStart = null;
       let measureLine = null;
       let animationFrame = null;
@@ -1491,6 +1655,9 @@
         const targetId = hits.map(hit => hit.object.userData.participantId || hit.object.parent?.userData.participantId).find(Boolean);
         if (!targetId || !raycaster.ray.intersectPlane(dragPlane, intersectPoint)) return;
         dragged = tokenMeshes.get(targetId);
+        const token = tokenInfo.find(item => item.participanteId === targetId);
+        draggedStartPosition = { x: token.x, z: token.z, worldX: dragged.position.x, worldZ: dragged.position.z };
+        campaignSync.lastTokenBroadcastAt = 0;
         controls.enabled = false;
         renderer.domElement.setPointerCapture(event.pointerId);
       });
@@ -1513,6 +1680,9 @@
         if (raycaster.ray.intersectPlane(dragPlane, intersectPoint)) {
           dragged.position.x = Math.max(-gridWidth * cell / 2, Math.min(gridWidth * cell / 2, intersectPoint.x));
           dragged.position.z = Math.max(-gridDepth * cell / 2, Math.min(gridDepth * cell / 2, intersectPoint.z));
+          broadcastLiveTokenPosition(page.id, dragged.userData.participantId,
+            Number((dragged.position.x / cell).toFixed(2)),
+            Number((dragged.position.z / cell).toFixed(2)));
         }
       });
       renderer.domElement.addEventListener("pointerup", event => {
@@ -1537,15 +1707,28 @@
         const data = tokenInfo.find(token => token.participanteId === dragged.userData.participantId);
         data.x = Number((dragged.position.x / cell).toFixed(2));
         data.z = Number((dragged.position.z / cell).toFixed(2));
+        broadcastLiveTokenPosition(page.id, data.participanteId, data.x, data.z, true);
         saveTokenPositions();
         dragged = null;
+        draggedStartPosition = null;
         controls.enabled = true;
       });
       renderer.domElement.addEventListener("pointercancel", () => {
         measureStart = null;
         paintSelecting = false;
         selectingStructure = false;
+        if (dragged && draggedStartPosition) {
+          dragged.position.x = draggedStartPosition.worldX;
+          dragged.position.z = draggedStartPosition.worldZ;
+          const token = tokenInfo.find(item => item.participanteId === dragged.userData.participantId);
+          if (token) {
+            token.x = draggedStartPosition.x;
+            token.z = draggedStartPosition.z;
+            broadcastLiveTokenPosition(page.id, token.participanteId, token.x, token.z, true);
+          }
+        }
         dragged = null;
+        draggedStartPosition = null;
         controls.enabled = true;
       });
       const editorPanel = $("#map3d-editor-panel");
@@ -1724,6 +1907,15 @@
       }
       animate();
       mapRuntime = {
+        pageId: page.id,
+        updateTokenPosition(participantId, x, z) {
+          updateRuntimeTokenPosition(participantId, x, z);
+          const mesh = tokenMeshes.get(participantId);
+          if (mesh) {
+            mesh.position.x = x * cell;
+            mesh.position.z = z * cell;
+          }
+        },
         resetCamera() { camera.position.set(0, Math.max(gridWidth, gridDepth) * 0.8, Math.max(gridWidth, gridDepth) * 0.95); controls.target.set(0, 0, 0); controls.update(); },
         dispose() {
           cancelAnimationFrame(animationFrame); resizeObserver.disconnect(); controls.dispose();
@@ -1738,10 +1930,13 @@
           renderer.dispose();
         }
       };
+      applyQueuedLiveTokenPositions(page.id);
     } catch (error) {
       console.warn("Three.js não carregou; exibindo a grade tática alternativa.", error);
       renderFallback(error.message || "biblioteca 3D indisponível");
-      mapRuntime = { resetCamera() {},       dispose() { mount.onpointerdown = null; mount.onpointermove = null; mount.onpointerup = null; mount.onclick = null; } };
+      if (!mapRuntime || mapRuntime.pageId !== page.id) {
+        mapRuntime = { pageId: page.id, updateTokenPosition() {}, resetCamera() {}, dispose() {} };
+      }
     }
     const editorPanel = $("#map3d-editor-panel");
     const editorToggle = $("#map3d-editor-toggle");
@@ -1766,7 +1961,7 @@
     });
     session.mapPlacingLight = false;
     renderPage(page);
-    showNotice("LUZ POSICIONADA", "Fonte de luz adicionada ao mapa. Exporte o config.js para torná-la permanente.");
+    showNotice("LUZ POSICIONADA", "Fonte de luz adicionada ao mapa. O salvamento automático enviará a alteração aos jogadores.");
   }
   function renderPhysics(page) {
     const evidence = [...(page.elementos || []).map((item, index) => ({ item, id: item.id || `elemento-${index + 1}`, title: item.rotulo || item.id || "EVIDÊNCIA", text: item.conteudoTexto })),
@@ -1979,7 +2174,7 @@
     $("#hotspot-dialog").close();
     pendingHotspot = null;
     renderPage(page);
-    showNotice(previous ? "PONTO ATUALIZADO" : "PONTO REGISTRADO", "Ponto de investigação salvo nesta sessão. Exporte o config.js para torná-lo permanente.");
+    showNotice(previous ? "PONTO ATUALIZADO" : "PONTO REGISTRADO", "Ponto salvo. O salvamento automático enviará a alteração aos jogadores.");
   }
   function openImageEditDialog(page, block = null) {
     pendingImagePage = { page, block };
@@ -2005,7 +2200,7 @@
     const updatedPage = page;
     pendingImagePage = null;
     renderPage(updatedPage);
-    showNotice("IMAGEM ATUALIZADA", "A imagem foi substituída nesta sessão. Exporte o config.js para salvar a alteração.");
+    showNotice("IMAGEM ATUALIZADA", "A imagem foi substituída. O salvamento automático enviará a alteração aos jogadores.");
   }
   function openAudioEditor(page, block = null, index = -1) {
     pendingAudioEdit = { page, block, index };
@@ -2061,7 +2256,7 @@
     $("#audio-edit-dialog").close();
     pendingAudioEdit = null;
     renderPage(page);
-    showNotice(block ? "ÁUDIO ATUALIZADO" : "ÁUDIO ADICIONADO", "O bloco foi salvo nesta sessão. Exporte config.js para tornar a alteração permanente.");
+    showNotice(block ? "ÁUDIO ATUALIZADO" : "ÁUDIO ADICIONADO", "O bloco foi salvo. O salvamento automático enviará a alteração aos jogadores.");
   }
   function isValidAudioSource(source) {
     if (/^[a-z][a-z0-9+.-]*:/i.test(source)) {
@@ -2099,7 +2294,7 @@
     $("#image-sides-dialog").close();
     pendingImagePage = null;
     renderPage(page);
-    showNotice("FRENTE E VERSO ATUALIZADOS", "Imagens e transcrições salvas nesta sessão. Exporte config.js para torná-las permanentes.");
+    showNotice("FRENTE E VERSO ATUALIZADOS", "Imagens e transcrições salvas. O salvamento automático enviará a alteração aos jogadores.");
   }
   function openImageTranscriptDialog(page, side) {
     const transcript = side === "frente" ? page.transcricaoFrente ?? page.transcricao ?? "" : page.transcricaoVerso || "";
@@ -2119,7 +2314,7 @@
     const { page, side } = pendingImagePage;
     page[side === "frente" ? "transcricaoFrente" : "transcricaoVerso"] = $("#image-transcript-editor").value;
     $("#image-transcript-readable").textContent = $("#image-transcript-editor").value || "Nenhuma transcrição disponível.";
-    $("#image-transcript-message").textContent = "TRANSCRIÇÃO SALVA NESTA SESSÃO. EXPORTE CONFIG.JS PARA PERSISTIR.";
+    $("#image-transcript-message").textContent = "TRANSCRIÇÃO SALVA. O SALVAMENTO AUTOMÁTICO ENVIARÁ A ALTERAÇÃO AOS JOGADORES.";
   }
   async function exportConfig() {
     const output = `window.CRIS_CONFIG = ${JSON.stringify(config, null, 2)};`;
@@ -2136,6 +2331,150 @@
       if (!copied) throw new Error("Não foi possível copiar. Verifique a permissão de área de transferência.", { cause: error });
       showNotice("CONFIGURAÇÃO COPIADA", "Configuração completa copiada para a área de transferência.");
     }
+  }
+
+  function setCampaignSyncMessage(text) {
+    const message = $("#campaign-sync-message");
+    if (message) message.textContent = text;
+  }
+  async function fetchPublishedCampaign() {
+    const response = await fetch(`${campaignSync.base}/api/campaign`, {
+      headers: { Accept: "application/json" },
+      credentials: "omit"
+    });
+    if (response.status === 404) return null;
+    if (!response.ok) {
+      const result = await response.json().catch(() => ({}));
+      throw new Error(result.error || `O Worker respondeu com HTTP ${response.status}.`);
+    }
+    const result = await response.json();
+    if (!result.campaign || typeof result.campaign !== "object") throw new Error("O Worker retornou uma campanha inválida.");
+    return result.campaign;
+  }
+  function applyPublishedCampaign(incoming) {
+    if (!Array.isArray(incoming.PAGINAS) || !Array.isArray(incoming.AGENTES) ||
+        !Array.isArray(incoming.USUARIOS_PERMITIDOS) || !incoming.USUARIOS_PERMITIDOS.includes("Mestre")) {
+      throw new TypeError("A configuração publicada é inválida.");
+    }
+    campaignSync.applyingRemote = true;
+    try {
+      pages.length = 0;
+      incoming.PAGINAS.forEach(page => pages.push(page));
+      Object.keys(config).forEach(key => { if (key !== "PAGINAS") delete config[key]; });
+      Object.assign(config, incoming, { PAGINAS: pages, CRIS_API_PROXY_URL: campaignSync.base });
+      config.SESSOES = Array.isArray(config.SESSOES) ? config.SESSOES : [];
+      config.PARTICIPANTES_SESSAO = Array.isArray(config.PARTICIPANTES_SESSAO) ? config.PARTICIPANTES_SESSAO : [];
+      campaignSync.loaded = true;
+      configuredParticipants.clear();
+      config.PARTICIPANTES_SESSAO.forEach(participant => configuredParticipants.set(participant.id, participant));
+      sessionManager.definirParticipantes(config.PARTICIPANTES_SESSAO);
+      const currentUser = $("#username").value;
+      $("#username").innerHTML = `<option value="">SELECIONE SEU IDENTIFICADOR</option>${config.USUARIOS_PERMITIDOS.map(user => `<option value="${escapeHtml(user)}">${escapeHtml(user)}</option>`).join("")}`;
+      $("#username").value = config.USUARIOS_PERMITIDOS.includes(currentUser) ? currentUser : "";
+      syncSessionRecordsFromPages();
+      localStorage.setItem(storageKeys.status, JSON.stringify(Object.fromEntries(config.AGENTES.map(agent => [agent.id, agent]))));
+      localStorage.setItem(storageKeys.protocol, JSON.stringify(config.PROTOCOLO_ATIVO || { titulo: "PROTOCOLO ATIVO", texto: "" }));
+      agents = loadAgents();
+      renderNavigation();
+      renderAgents();
+      renderTacticalPanel();
+      if (session.master && session.dev) {
+        renderProtocolEditor();
+        renderClueOrganizer();
+      }
+      if (session.pageId && pages.some(page => page.id === session.pageId)) openPage(session.pageId);
+      else if (session.user) openPage(pages.find(page => page.id === config.PAGINA_PADRAO)?.id || pages[0]?.id);
+      if (session.user && session.user !== "Mestre" && !config.USUARIOS_PERMITIDOS.includes(session.user)) {
+        $("#logout").click();
+        $("#login-message").textContent = "SEU ACESSO FOI REMOVIDO DA CAMPANHA.";
+      }
+    } finally {
+      campaignSync.applyingRemote = false;
+    }
+  }
+  async function publishCampaign() {
+    if (!campaignSync.base) throw new Error("Configure CRIS_API_PROXY_URL em config.js com a URL do Worker.");
+    if (!session.master || !campaignSync.token) throw new Error("Entre como Mestre para publicar.");
+    campaignSync.applyingRemote = true;
+    try {
+      config.PARTICIPANTES_SESSAO = sessionManager.getParticipantes();
+      config.AGENTES = agents.map(agent => ({ ...agent }));
+    } finally {
+      campaignSync.applyingRemote = false;
+    }
+    setCampaignSyncMessage("PUBLICANDO CAMPANHA...");
+    const response = await fetch(`${campaignSync.base}/api/campaign`, {
+      method: "PUT",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${campaignSync.token}`
+      },
+      credentials: "omit",
+      body: JSON.stringify(config)
+    });
+    const result = await response.json().catch(() => ({}));
+    if (response.status === 401) campaignSync.token = "";
+    if (!response.ok) throw new Error(result.error || `O Worker respondeu com HTTP ${response.status}.`);
+    setCampaignSyncMessage("ALTERAÇÕES SALVAS. JOGADORES CONECTADOS ATUALIZADOS.");
+  }
+  function connectCampaignLive() {
+    if (!campaignSync.base || campaignSync.socket) return;
+    if (typeof WebSocket !== "function") {
+      setCampaignSyncMessage("ESTE NAVEGADOR NÃO SUPORTA SINCRONIZAÇÃO AO VIVO.");
+      return;
+    }
+    let socket;
+    try {
+      const socketUrl = `${campaignSync.base.replace(/^http/, "ws")}/api/campaign/live`;
+      socket = new WebSocket(socketUrl);
+    } catch (error) {
+      setCampaignSyncMessage(`NÃO FOI POSSÍVEL CONECTAR: ${error.message}`);
+      return;
+    }
+    campaignSync.socket = socket;
+    socket.onopen = async () => {
+      setCampaignSyncMessage("SINCRONIZAÇÃO AO VIVO CONECTADA.");
+      if (session.master && campaignSync.token) {
+        socket.send(JSON.stringify({ type: "authenticate", token: campaignSync.token }));
+      }
+      try {
+        const latest = await fetchPublishedCampaign();
+        if (latest) applyPublishedCampaign(latest);
+      } catch (error) {
+        setCampaignSyncMessage(`FALHA AO ATUALIZAR CAMPANHA: ${error.message}`);
+      }
+    };
+    socket.onmessage = async event => {
+      let message;
+      try { message = JSON.parse(event.data); } catch { return; }
+      if (message.type === "token-position") {
+        applyLiveTokenPosition(message);
+        return;
+      }
+      if (message.type === "live-authenticated") return;
+      if (message.type !== "campaign-updated") return;
+      try {
+        applyPublishedCampaign(await fetchPublishedCampaign());
+        setCampaignSyncMessage("CAMPANHA ATUALIZADA PELO MESTRE.");
+      } catch (error) {
+        setCampaignSyncMessage(`FALHA AO ATUALIZAR: ${error.message}`);
+      }
+    };
+    socket.onerror = () => socket.close();
+    socket.onclose = () => {
+      if (campaignSync.socket === socket) campaignSync.socket = null;
+      if (session.user) {
+        clearTimeout(campaignSync.reconnectTimer);
+        campaignSync.reconnectTimer = setTimeout(connectCampaignLive, 5000);
+      }
+    };
+  }
+  function disconnectCampaignLive() {
+    clearTimeout(campaignSync.reconnectTimer);
+    campaignSync.reconnectTimer = null;
+    if (campaignSync.socket) campaignSync.socket.close();
+    campaignSync.socket = null;
   }
 
   function setupPhysics(page) {
@@ -2995,9 +3334,60 @@
             : entry.kind === "BLOCO" && entry.source?.tipo === "log"
               ? `<button type="button" class="clue-edit-button" data-clue-edit="${escapeHtml(entry.key)}">EDITAR ÁUDIO</button>`
               : "";
-        return `<div class="clue-entry" data-clue-entry="${escapeHtml(entry.key)}"><div class="clue-entry-title"><b>${escapeHtml(entry.title)}</b><small>${escapeHtml(entry.page.titulo)} // ${escapeHtml(entry.kind)}</small>${editControl}</div><label>SESSÃO<input data-clue-session="${escapeHtml(entry.key)}" list="clue-session-options" value="${escapeHtml(entry.sessao)}" placeholder="Ex.: Sessão 01"></label><label class="inline-check clue-visibility"><input type="checkbox" data-clue-hidden="${escapeHtml(entry.key)}" ${entry.hidden ? "checked" : ""}> OCULTAR DOS JOGADORES</label></div>`;
+        const deleteControl = entry.kind === "PÁGINA"
+          ? `<button type="button" class="clue-delete-button" data-clue-delete="${escapeHtml(entry.key)}">EXCLUIR PISTA</button>`
+          : "";
+        return `<div class="clue-entry" data-clue-entry="${escapeHtml(entry.key)}"><div class="clue-entry-title"><b>${escapeHtml(entry.title)}</b><small>${escapeHtml(entry.page.titulo)} // ${escapeHtml(entry.kind)}</small>${editControl}${deleteControl}</div><label>SESSÃO<input data-clue-session="${escapeHtml(entry.key)}" list="clue-session-options" value="${escapeHtml(entry.sessao)}" placeholder="Ex.: Sessão 01"></label><label class="inline-check clue-visibility"><input type="checkbox" data-clue-hidden="${escapeHtml(entry.key)}" ${entry.hidden ? "checked" : ""}> OCULTAR DOS JOGADORES</label></div>`;
       }).join("")}</section>`;
     }).join("")}`;
+  }
+
+  function confirmClueDelete(page) {
+    pendingClueDelete = page;
+    $("#clue-delete-message").textContent = `Excluir "${page.titulo}" e todos os pontos associados? Essa alteração será sincronizada com os jogadores.`;
+    $("#clue-delete-dialog").showModal();
+    $("#clue-delete-confirm").focus();
+  }
+
+  function deleteClue(event) {
+    event.preventDefault();
+    const page = pendingClueDelete;
+    pendingClueDelete = null;
+    if (!page || !pages.includes(page)) {
+      $("#clue-delete-dialog").close();
+      return;
+    }
+
+    const removedIds = new Set([page.id, ...pages
+      .filter(candidate => candidate.origemDedicada?.paginaId === page.id)
+      .map(candidate => candidate.id)]);
+    if (!pages.some(candidate => !removedIds.has(candidate.id))) {
+      $("#clue-delete-dialog").close();
+      showNotice("PISTA PRESERVADA", "O terminal precisa manter pelo menos uma pista para continuar funcionando.");
+      return;
+    }
+    for (let index = pages.length - 1; index >= 0; index -= 1) {
+      if (removedIds.has(pages[index].id)) pages.splice(index, 1);
+    }
+    const fallback = pages.find(candidate => candidate.id === config.PAGINA_PADRAO) || pages[0];
+    if (removedIds.has(config.PAGINA_PADRAO)) config.PAGINA_PADRAO = fallback?.id || "";
+    $("#clue-delete-dialog").close();
+
+    if (removedIds.has(session.pageId)) {
+      session.pageId = null;
+      session.previousPageId = null;
+      if (fallback) openPage(fallback.id);
+      else {
+        document.body.classList.remove("dedicated-focus", "tactical-focus", "model-focus");
+        $("#crumb").textContent = "NENHUMA PISTA";
+        $("#page-content").innerHTML = "";
+        renderNavigation();
+      }
+    } else {
+      renderNavigation();
+    }
+    renderClueOrganizer();
+    beep(320);
   }
 
   function addClueSession() {
@@ -3235,6 +3625,12 @@
       renderNavigation();
       return;
     }
+    const deleteButton = event.target.closest("[data-clue-delete]");
+    if (deleteButton) {
+      const entry = clueRegistry.get(deleteButton.dataset.clueDelete);
+      if (entry?.kind === "PÁGINA") confirmClueDelete(entry.page);
+      return;
+    }
     const editButton = event.target.closest("[data-clue-edit]");
     if (!editButton) return;
     const entry = clueRegistry.get(editButton.dataset.clueEdit);
@@ -3396,6 +3792,7 @@
   function init() {
     syncSessionRecordsFromPages();
     $("#username").innerHTML = `<option value="">SELECIONE SEU IDENTIFICADOR</option>${config.USUARIOS_PERMITIDOS.map(user => `<option value="${escapeHtml(user)}">${escapeHtml(user)}</option>`).join("")}`;
+    if (campaignSync.error) $("#login-message").textContent = campaignSync.error;
     $("#official-item-list").innerHTML = window.CRISItensOficiais.ITENS.map(item => `<option value="${escapeHtml(item.nome)}"></option>`).join("");
     renderTacticalPanel();
     renderRaidPanel();
@@ -3412,13 +3809,14 @@
       const signature = JSON.stringify(participants.map(person => [person.id, person.lado, person.ativo]));
       if (signature !== participantSignature && pages.find(page => page.id === session.pageId)?.tipo === "mapa_3d") openPage(session.pageId);
       participantSignature = signature;
+      scheduleCampaignPublish();
     });
     $("#username").addEventListener("change", () => {
       const isMaster = $("#username").value.trim() === "Mestre";
       $("#password-wrap").classList.toggle("hidden", !isMaster);
       $("#password").required = isMaster;
     });
-    $("#login-form").onsubmit = event => {
+    $("#login-form").onsubmit = async event => {
       event.preventDefault();
       const username = $("#username").value.trim();
       const message = $("#login-message");
@@ -3427,10 +3825,30 @@
         beep(180, 0.12);
         return;
       }
-      if (username === "Mestre" && $("#password").value !== config.SENHA_MESTRE) {
-        message.textContent = "CHAVE INCORRETA. ACESSO NEGADO.";
-        beep(180, 0.12);
-        return;
+      if (username === "Mestre") {
+        if (!campaignSync.base) {
+          message.textContent = "CONFIGURE CRIS_API_PROXY_URL E OS SEGREDOS DO WORKER PARA AUTENTICAR O MESTRE.";
+          beep(180, 0.12);
+          return;
+        }
+        message.textContent = "VALIDANDO ACESSO DO MESTRE...";
+        try {
+          const response = await fetch(`${campaignSync.base}/api/master-login`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Accept: "application/json" },
+            credentials: "omit",
+            body: JSON.stringify({ username, password: $("#password").value })
+          });
+          const result = await response.json().catch(() => ({}));
+          if (!response.ok || typeof result.token !== "string") {
+            throw new Error(result.error || "Identificação ou senha do Mestre inválida.");
+          }
+          campaignSync.token = result.token;
+        } catch (error) {
+          message.textContent = error.message;
+          beep(180, 0.12);
+          return;
+        }
       }
       session.user = username;
       session.master = username === "Mestre";
@@ -3443,6 +3861,7 @@
       renderTacticalPanel();
       renderNavigation();
       openPage(pages.find(page => page.id === config.PAGINA_PADRAO)?.id || pages[0].id);
+      connectCampaignLive();
       beep(740);
     };
     $("#master-mode").onclick = () => {
@@ -3471,6 +3890,8 @@
       $("#password-wrap").classList.add("hidden");
       $("#password").required = false;
       $("#login-message").textContent = "";
+      campaignSync.token = "";
+      disconnectCampaignLive();
     };
     $("#home-link").onclick = event => { event.preventDefault(); openPage(config.PAGINA_PADRAO); };
     $("#sync-open").onclick = () => {
@@ -3528,6 +3949,13 @@
     $("#image-transcript-form").onsubmit = saveImageTranscript;
     $("#image-transcript-dialog .close-button").onclick = () => { pendingImagePage = null; };
     $("#clue-create-dialog .close-button").onclick = () => { pendingClueEdit = null; };
+    $("#clue-delete-form").onsubmit = deleteClue;
+    $("#clue-delete-cancel").onclick = () => {
+      pendingClueDelete = null;
+      $("#clue-delete-dialog").close();
+    };
+    $("#clue-delete-dialog .close-button").onclick = () => { pendingClueDelete = null; };
+    $("#clue-delete-dialog").onclose = () => { pendingClueDelete = null; };
     $("#clue-add").onclick = () => openClueEditor();
     $("#session-add").onclick = () => {
       try { addClueSession(); }
@@ -3546,10 +3974,17 @@
       try {
         config.PROTOCOLO_ATIVO = { titulo, texto };
         localStorage.setItem(storageKeys.protocol, JSON.stringify(config.PROTOCOLO_ATIVO));
-        $("#protocol-message").textContent = "PROTOCOLO SALVO NESTE NAVEGADOR.";
+        $("#protocol-message").textContent = "PROTOCOLO SALVO. O SALVAMENTO AUTOMÁTICO ENVIARÁ A ALTERAÇÃO AOS JOGADORES.";
         if (session.pageId) openPage(session.pageId);
       } catch (error) {
         $("#protocol-message").textContent = `FALHA AO SALVAR: ${error.message}`;
+      }
+    };
+    $("#campaign-publish").onclick = async () => {
+      try {
+        await publishCampaign();
+      } catch (error) {
+        setCampaignSyncMessage(`FALHA AO PUBLICAR: ${error.message}`);
       }
     };
     $("#clue-organizer").onchange = updateClueMetadata;
@@ -3688,4 +4123,9 @@
   }
 
   init();
-})();
+  campaignSync.ready = true;
+})().catch(error => {
+  console.error("Falha ao iniciar o terminal C.R.I.S.", error);
+  const message = document.querySelector("#login-message");
+  if (message) message.textContent = `FALHA AO INICIAR: ${error.message}`;
+});

@@ -151,7 +151,7 @@
       atributos: {
         forca: numberOrZero(rawAttributes.str),
         agilidade: numberOrZero(rawAttributes.dex),
-        intelecto: numberOrZero(rawAttributes.int),
+        inteligencia: numberOrZero(rawAttributes.int),
         presenca: numberOrZero(rawAttributes.pre),
         vigor: numberOrZero(rawAttributes.con)
       },

@@ -131,6 +131,10 @@ input:focus, textarea:focus, select:focus { border-color: var(--green); box-shad
 .clue-entry-title { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .clue-entry-title b { color: #b8c5bb; font-size: 8px; overflow-wrap: anywhere; }
 .clue-entry-title small { color: #67756b; font-size: 7px; overflow-wrap: anywhere; }
+.clue-edit-button, .clue-delete-button { align-self: flex-start; margin-top: 4px; padding: 4px 6px; background: transparent; cursor: pointer; font: inherit; font-size: 7px; }
+.clue-edit-button { border: 1px solid #435346; color: #a9bd9d; }
+.clue-delete-button, .clue-delete-confirm { border: 1px solid #75483f; color: #df9585; background: #241311; }
+.clue-delete-button:hover, .clue-delete-confirm:hover { background: #75483f; color: #fff0ec; }
 .clue-entry > label:not(.inline-check) { margin: 7px 0 3px; font-size: 7px; }
 .clue-entry input:not([type="checkbox"]) { padding: 5px 6px; font-size: 8px; }
 .clue-entry .clue-visibility { margin: 6px 0 0; color: #a88473; font-size: 7px; }

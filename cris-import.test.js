@@ -56,7 +56,7 @@ test("Firestore decoding maps only sheet values and omits rule descriptions", ()
   assert.equal(profile.nome, "Ficha de teste");
   assert.equal(profile.nex, 5);
   assert.equal(profile.pvAtual, 17);
-  assert.deepEqual(profile.atributos, { forca: 1, agilidade: 2, intelecto: 4, presenca: 3, vigor: 2 });
+  assert.deepEqual(profile.atributos, { forca: 1, agilidade: 2, inteligencia: 4, presenca: 3, vigor: 2 });
   assert.deepEqual(profile.pericias, [{ nome: "Investigação", atributo: "", bonus: 4, treinamento: "treinado" }]);
   assert.deepEqual(profile.ataques, [{ nome: "Ataque de teste", damage: "1d6" }]);
   assert.deepEqual(profile.habilidades, [{ nome: "Habilidade de teste", cost: 1 }]);

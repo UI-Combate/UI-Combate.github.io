@@ -168,7 +168,9 @@ test("full NPC sheets are normalized and invalid sheet JSON shapes are rejected"
     resistenciasTexto: "Fogo 5"
   });
 
-  assert.deepEqual(npc.atributos, { vigor: 4 });
+  assert.deepEqual(npc.atributos, {
+    inteligencia: 0, presenca: 0, vigor: 4, forca: 0, agilidade: 0
+  });
   assert.equal(npc.pericias[0].bonus, 8);
   assert.equal(npc.ataques[0].nome, "Golpe");
   assert.equal(npc.habilidades[0].nome, "Rugido");
@@ -185,6 +187,25 @@ test("full NPC sheets are normalized and invalid sheet JSON shapes are rejected"
     tipoEntidade: "npc",
     atributos: ["não é um objeto"]
   }), /Atributos precisa ser um objeto/);
+  assert.throws(() => normalizeParticipant({
+    id: "atributo-invalido",
+    nome: "Atributo inválido",
+    tipoEntidade: "npc",
+    atributos: { destreza: 2 }
+  }), /Atributo desconhecido/);
+});
+
+test("NPC attributes use the five canonical names and accept legacy intellecto data", () => {
+  const npc = normalizeParticipant({
+    id: "npc-legado",
+    nome: "NPC legado",
+    tipoEntidade: "npc",
+    atributos: { intelecto: 3, "Presença": 2, vigor: 1, forca: 4, agilidade: 5 }
+  });
+
+  assert.deepEqual(npc.atributos, {
+    inteligencia: 3, presenca: 2, vigor: 1, forca: 4, agilidade: 5
+  });
 });
 
 test("elemental creatures prioritize an oppressed target and use their element-specific posture", () => {

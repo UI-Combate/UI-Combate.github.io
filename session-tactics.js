@@ -22,6 +22,7 @@
     boss: { nome: "Boss", proporcao: 1.65, pv: 2.2, defesa: 4, ataque: 4, dano: 0.8, rd: 5, resistencia: 20, extra: 2 }
   });
   const DEFAULT_STORAGE_KEY = "cris-session-participants-v1";
+  const ATTRIBUTE_KEYS = Object.freeze(["inteligencia", "presenca", "vigor", "forca", "agilidade"]);
 
   function clone(value) {
     return JSON.parse(JSON.stringify(value));
@@ -44,14 +45,19 @@
     return [...new Set(values.map(value => value.trim()).filter(Boolean))];
   }
 
-  function normalizeNumericMap(input, fieldName) {
-    if (input === undefined || input === null) return {};
-    if (typeof input !== "object" || Array.isArray(input)) throw new TypeError(`${fieldName} precisa ser um objeto.`);
-    return Object.fromEntries(Object.entries(input).map(([name, value]) => {
+  function normalizeAttributes(input) {
+    if (input === undefined || input === null) input = {};
+    if (typeof input !== "object" || Array.isArray(input)) throw new TypeError("Atributos precisa ser um objeto.");
+    const attributes = Object.fromEntries(ATTRIBUTE_KEYS.map(name => [name, 0]));
+    Object.entries(input).forEach(([name, value]) => {
       const number = Number(value);
-      if (!name.trim() || !Number.isFinite(number)) throw new TypeError(`${fieldName} contém um valor inválido.`);
-      return [name.trim(), number];
-    }));
+      if (!Number.isFinite(number)) throw new TypeError("Atributos contém um valor inválido.");
+      const normalizedName = name.trim().toLocaleLowerCase("pt-BR").normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+      const key = normalizedName === "intelecto" ? "inteligencia" : normalizedName;
+      if (!ATTRIBUTE_KEYS.includes(key)) throw new TypeError(`Atributo desconhecido: ${name}. Use ${ATTRIBUTE_KEYS.join(", ")}.`);
+      attributes[key] = number;
+    });
+    return attributes;
   }
 
   function normalizeSheetRecords(input, fieldName) {
@@ -135,7 +141,7 @@
       origem: String(input.origem || ""),
       classe: String(input.classe || ""),
       descricao: String(input.descricao || ""),
-      atributos: normalizeNumericMap(input.atributos, "Atributos"),
+      atributos: normalizeAttributes(input.atributos),
       pericias: normalizeSheetRecords(input.pericias, "Perícias"),
       habilidades: normalizeSheetRecords(input.habilidades, "Habilidades"),
       ataques: normalizeSheetRecords(input.ataques, "Ataques"),

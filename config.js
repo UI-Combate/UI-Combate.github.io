@@ -7,7 +7,8 @@ window.CRIS_CONFIG = {
   // Em AGENTES, fichaUrl pode guardar o link público. No painel Mestre, leia a ficha e escolha o agente local de destino.
   // A importação consulta somente characters/{id} público no Firestore e descarta descrições textuais extensas.
   // Opcional: URL raiz do Cloudflare Worker após o deploy, por exemplo "https://cris-proxy.seu-nome.workers.dev".
-  // Com o Worker definido, fichas C.R.I.S. e mídias externas usam rotas restritas e não precisam de CORS do servidor original.
+  // Com o Worker definido, fichas C.R.I.S., mídias externas e a campanha publicada usam o Worker.
+  // O Mestre autentica no Worker; alterações salvas no DEV e na mesa tática são enviadas automaticamente aos jogadores conectados.
   // Sem o Worker, fichas usam a chave pública abaixo e mídias são carregadas diretamente do servidor de origem.
   CRIS_API_PROXY_URL: "",
   // Fallback sem Worker: a chave de cliente é pública; restrinja-a ao domínio do Pages e à API do Firestore.
@@ -20,12 +21,11 @@ window.CRIS_CONFIG = {
   // A calculadora zera imunidades, subtrai RD + resistência do tipo e dobra o restante em vulnerabilidades ou vantagem elemental.
   // Ciclo elemental: Morte oprime Sangue, Sangue oprime Conhecimento, Conhecimento oprime Energia, Energia oprime Morte.
   // Uma opressão dobra o dano elemental após as reduções e aplica -2d20 ao teste de resistência, quando houver.
-  // Fichas podem preencher atributos (objeto numérico), pericias/ataques/habilidades (listas de objetos com nome).
+  // NPCs usam os cinco atributos: inteligencia, presenca, vigor, forca e agilidade. Valores ausentes viram zero.
+  // Fichas podem preencher pericias/ataques/habilidades (listas de objetos com nome).
   // Exemplo: ataques:[{nome:"Golpe",bonusAtaque:8,dano:"2d6",tipoDano:"físico",alcance:"curto"}].
   USUARIOS_PERMITIDOS: ["Mestre", "AgenteX", "AgenteY", "AgenteZ"],
-  // Altere esta chave antes de compartilhar o terminal. Login client-side é demonstrativo,
-  // não substitui autenticação real para dados ou campanhas sensíveis.
-  SENHA_MESTRE: "ParanoiaTotal",
+  // A senha do Mestre é configurada como segredo MASTER_PASSWORD no Cloudflare Worker.
   PAGINA_PADRAO: "inicio",
   PROTOCOLO_ATIVO: {
     titulo: "PROTOCOLO ATIVO",
@@ -48,7 +48,7 @@ window.CRIS_CONFIG = {
       id: "cultista-01", nome: "Cultista", tipoEntidade: "ameaca_humana", lado: "ameaca", isNPC: true,
       nex: 20, pvAtual: 18, pvMax: 18, peAtual: 0, peMax: 0, sanAtual: 0, sanMax: 0,
       defesa: 14, iniciativa: 3, descricao: "Ficha humana caseira de demonstração; ajuste à sua campanha.",
-      atributos: { forca: 2, agilidade: 2, intelecto: 1, presenca: 1, vigor: 2 },
+      atributos: { inteligencia: 1, presenca: 1, vigor: 2, forca: 2, agilidade: 2 },
       pericias: [{ nome: "Pontaria", bonus: 5 }, { nome: "Furtividade", bonus: 5 }],
       ataques: [{ nome: "Pistola", bonusAtaque: 5, dano: "1d10", tipoDano: "balístico", alcance: "curto" }],
       habilidades: [{ nome: "Ordem do culto", descricao: "Mantém a intenção da missão sob pressão; efeito narrativo de exemplo." }],
@@ -59,7 +59,7 @@ window.CRIS_CONFIG = {
       id: "criatura-01", nome: "Vulto", tipoEntidade: "criatura_paranormal", lado: "ameaca", isNPC: true,
       elemento: "Morte", nex: 25, vd: 40, pvAtual: 40, pvMax: 40, peAtual: 0, peMax: 0, sanAtual: 0, sanMax: 0,
       defesa: 16, iniciativa: 5, rd: 0, descricao: "Ficha de exemplo preenchida pelo Mestre.",
-      atributos: { forca: 3, agilidade: 2, intelecto: 1, presenca: 2, vigor: 3 },
+      atributos: { inteligencia: 1, presenca: 2, vigor: 3, forca: 3, agilidade: 2 },
       pericias: [{ nome: "Fortitude", bonus: 8 }],
       ataques: [{ nome: "Investida", bonusAtaque: 8, dano: "2d6", tipoDano: "físico", alcance: "curto" }],
       habilidades: [{ nome: "Passo silencioso", descricao: "Ajuste o efeito e a DT conforme a ficha da sua campanha." }]
