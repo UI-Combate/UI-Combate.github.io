@@ -1,0 +1,457 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#080c0c">
+  <title>C.R.I.S. // Terminal de Investigação</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+  <script type="importmap">
+    { "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js" } }
+  </script>
+  <script type="module" src="https://ajax.googleapis.com/ajax/libs/model-viewer/4.0.0/model-viewer.min.js"></script>
+  <script src="config.js"></script>
+  <script src="itens_oficiais_ordem.js"></script>
+  <script src="session-tactics.js"></script>
+  <script src="cris-import.js"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/matter-js@0.20.0/build/matter.min.js"></script>
+  <script defer src="app.js"></script>
+</head>
+<body>
+  <div class="crt" aria-hidden="true"></div>
+  <div id="app">
+    <section id="login-screen" class="login-screen">
+      <div class="login-card">
+        <div class="brand-mark">C.R.I.S. <span> // NÚCLEO DE ACESSO</span></div>
+        <div class="terminal-label">CONEXÃO SEGURA // ORDO REALITAS</div>
+        <h1>IDENTIFIQUE-SE <span>//</span><br>QUEM ESTÁ ACESSANDO O TERMINAL?</h1>
+        <form id="login-form">
+          <label for="username">IDENTIFICAÇÃO</label>
+          <select id="username" name="username" autocomplete="username" required>
+            <option value="">SELECIONE SEU IDENTIFICADOR</option>
+          </select>
+          <div id="password-wrap" class="hidden">
+            <label for="password">CHAVE DE ACESSO DO MESTRE</label>
+            <input id="password" name="password" type="password" autocomplete="current-password" placeholder="••••••••••••">
+          </div>
+          <button type="submit" class="primary-button">[ ESTABELECER CONEXÃO ]</button>
+          <p id="login-message" class="message" aria-live="polite"></p>
+        </form>
+        <div class="login-foot">ACESSO MONITORADO // TODAS AS AÇÕES SÃO REGISTRADAS</div>
+      </div>
+    </section>
+
+    <div id="terminal" class="terminal hidden">
+      <header class="topbar">
+        <a class="brand" href="#" id="home-link">C.R.I.S.<small>TERMINAL DE INVESTIGAÇÃO</small></a>
+        <div class="connection"><i></i> CONEXÃO ATIVA <span id="current-user"></span></div>
+        <div class="top-actions">
+          <button id="sound-toggle" class="icon-button" title="Ativar/desativar sons" aria-label="Ativar ou desativar sons">♪ <span>SOM</span></button>
+          <button id="master-mode" class="icon-button hidden" title="Ativar modo de edição">⚙ <span>DEV</span></button>
+          <button id="logout" class="icon-button" title="Encerrar sessão">⏻ <span>SAIR</span></button>
+        </div>
+      </header>
+      <div class="workspace">
+        <aside class="sidebar">
+          <div class="sidebar-heading">ARQUIVOS DISPONÍVEIS <span id="page-count">00</span></div>
+          <nav id="page-nav" aria-label="Arquivos disponíveis"></nav>
+          <div class="agent-panel">
+            <div class="sidebar-heading">MONITOR C.R.I.S. <span class="live"><i></i> LIVE</span></div>
+            <div id="agent-list"></div>
+            <button id="sync-open" class="sync-button">↻ SINCRONIZAR C.R.I.S.</button>
+          </div>
+          <section id="session-panel" class="session-panel hidden" aria-label="Controle de sessão e IA tática">
+            <div class="sidebar-heading">SESSÃO & IA TÁTICA <span class="live">MESTRE</span></div>
+            <div class="session-tools">
+              <details class="dev-settings" open>
+                <summary>EDITAR PROTOCOLO DA HOME</summary>
+                <label for="protocol-title">TÍTULO</label>
+                <input id="protocol-title">
+                <label for="protocol-text">MENSAGEM</label>
+                <textarea id="protocol-text" rows="3"></textarea>
+                <button id="protocol-save" class="sync-button">SALVAR PROTOCOLO</button>
+                <p id="protocol-message" class="message" aria-live="polite"></p>
+              </details>
+              <details class="dev-settings">
+                <summary>ORGANIZAR PISTAS POR SESSÃO</summary>
+                <p class="panel-disclaimer">Defina a sessão de cada página e pista. Itens marcados ficam fora da visualização dos jogadores. Exporte o config.js para salvar as mudanças.</p>
+                <div class="clue-organizer-actions">
+                  <button id="session-add" type="button" class="secondary-button">+ ADICIONAR SESSÃO</button>
+                  <button id="clue-add" type="button" class="secondary-button">+ ADICIONAR PISTA</button>
+                </div>
+                <div id="clue-organizer"></div>
+              </details>
+              <button id="participant-add-open" class="sync-button">+ PARTICIPANTE / NPC</button>
+              <div id="participant-list" class="participant-list"></div>
+              <label for="threat-level">BALANCEAMENTO // AMEAÇA</label>
+              <select id="threat-level">
+                <option value="normal">Normal</option>
+                <option value="miniboss">Miniboss</option>
+                <option value="boss">Boss</option>
+              </select>
+              <label for="enemy-count">AMEAÇAS HOSTIS ADICIONAIS (AS ATIVAS SÃO CONTADAS)</label>
+              <input id="enemy-count" type="number" min="0" step="1" value="0">
+              <button id="calculate-balance" class="sync-button">CALCULAR BALANCEAMENTO</button>
+              <div id="balance-card" class="tactical-card compact" aria-live="polite"></div>
+              <label for="balance-target">CRIATURA / AMEAÇA PARA AJUSTAR</label>
+              <select id="balance-target"></select>
+              <button id="balance-creature" class="sync-button">BALANCEAR CRIATURA PARA A MESA</button>
+              <div id="creature-balance-result" class="tactical-card compact" aria-live="polite">Selecione uma ameaça para calcular a sugestão de ficha.</div>
+              <button id="creature-balance-apply" class="sync-button hidden">APLICAR SUGESTÃO À FICHA</button>
+              <label for="tactical-enemy">INIMIGO PARA SUGESTÃO</label>
+              <select id="tactical-enemy"></select>
+              <label for="scene-context">SITUAÇÃO DA CENA</label>
+              <select id="scene-context">
+                <option value="lutar">Lutar</option>
+                <option value="proteger">Proteger</option>
+                <option value="esconder">Esconder / emboscar</option>
+              </select>
+              <label for="scene-objective">OBJETIVO (OPCIONAL)</label>
+              <input id="scene-objective" placeholder="Ritual, alvo ou posição">
+              <label class="inline-check"><input id="scene-dark" type="checkbox"> CENA SEM ILUMINAÇÃO</label>
+              <button id="suggest-tactic" class="sync-button">GERAR SUGESTÃO TÁTICA</button>
+              <div id="tactic-card" class="tactical-card" aria-live="polite"><span>SELECIONE UM INIMIGO PARA COMEÇAR.</span></div>
+              <details class="dev-settings">
+                <summary>RESPOSTA DE NPC // SITUAÇÃO LIVRE</summary>
+                <p class="panel-disclaimer">Descreva a situação ou ordem. O sistema sugere uma reação; o Mestre decide os testes e registra o desfecho.</p>
+                <label for="npc-response-participant">NPC</label>
+                <select id="npc-response-participant"></select>
+                <label for="npc-response-situation">SITUAÇÃO / ORDEM</label>
+                <textarea id="npc-response-situation" rows="3" placeholder="Ex.: Há um homem desacordado no chão. O NPC tem algemas."></textarea>
+                <button id="npc-response-generate" class="sync-button">GERAR RESPOSTA DO NPC</button>
+                <div id="npc-response-card" class="tactical-card" aria-live="polite">Descreva uma situação para começar.</div>
+                <div id="npc-response-history" class="npc-response-history"></div>
+              </details>
+              <details class="dev-settings">
+                <summary>CALCULADORA DE DANO // NPC</summary>
+                <p class="panel-disclaimer">Informe dano e elemento de origem. Imunidade zera; RD e resistência são subtraídas; vulnerabilidade e opressão elemental dobram o dano restante. Aplicar PV exige confirmação.</p>
+                <label for="damage-npc">ALVO</label>
+                <select id="damage-npc"></select>
+                <div class="form-grid">
+                  <div><label for="damage-raw">DANO BRUTO</label><input id="damage-raw" type="number" min="0" step="1" value="0"></div>
+                  <div><label for="damage-type">TIPO DE DANO</label><input id="damage-type" placeholder="Físico, fogo, energia..."></div>
+                </div>
+                <div class="form-grid">
+                  <div><label for="damage-element">ELEMENTO DE ORIGEM</label><select id="damage-element"><option value="">Não elemental</option><option>Morte</option><option>Sangue</option><option>Conhecimento</option><option>Energia</option></select></div>
+                  <label class="inline-check"><input id="damage-resistance-test" type="checkbox"> O efeito exige teste de resistência</label>
+                </div>
+                <button id="damage-calculate" class="sync-button">CALCULAR DANO REAL</button>
+                <div id="damage-result" class="tactical-card" aria-live="polite">Selecione o alvo e informe o dano recebido.</div>
+                <button id="damage-apply" class="sync-button hidden">APLICAR DANO AO PV</button>
+              </details>
+              <details class="dev-settings">
+                <summary>PLANEJADOR DE RAID</summary>
+                <p class="panel-disclaimer">Cadastre os NPCs disponíveis e marque quem será enviado. A avaliação usa o NEX total e um mínimo de equipe por dificuldade; é uma estimativa de mesa.</p>
+                <label for="raid-location">LOCAL / OBJETIVO</label>
+                <input id="raid-location" placeholder="Ex.: Galpão tomado por cultistas">
+                <label for="raid-difficulty">DIFICULDADE DA RAID</label>
+                <select id="raid-difficulty">
+                  <option value="facil">Fácil</option>
+                  <option value="moderada" selected>Moderada</option>
+                  <option value="dificil">Difícil</option>
+                  <option value="extrema">Extrema</option>
+                </select>
+                <form id="raid-add-form" class="raid-add-form">
+                  <label for="raid-npc-name">ADICIONAR NPC // NOME E NEX</label>
+                  <div class="raid-add-row"><input id="raid-npc-name" required placeholder="Nome"><input id="raid-npc-nex" type="number" min="0" max="100" required placeholder="NEX"><button type="submit" class="secondary-button">+</button></div>
+                </form>
+                <div id="raid-roster" class="raid-roster"></div>
+                <button id="raid-calculate" class="sync-button">AVALIAR EQUIPE DA RAID</button>
+                <div id="raid-result" class="tactical-card" aria-live="polite">Adicione NPCs para avaliar a composição.</div>
+              </details>
+              <p class="panel-disclaimer">ESTIMATIVAS DE MESA // CONFIRME FICHA E REGRAS</p>
+            </div>
+          </section>
+          <div class="sidebar-foot">SISTEMA OPERACIONAL<br>PROTOCOLO DE CAMPO // v1.0</div>
+        </aside>
+        <main class="main-content">
+          <div class="breadcrumb"><span>TERMINAL</span><b>/</b><span id="crumb">INÍCIO</span><span class="spacer"></span><span id="clock"></span></div>
+          <section id="page-content" class="page-content" aria-live="polite"></section>
+          <footer class="statusline"><span><i class="live-dot"></i> SISTEMA NOMINAL</span><span>CRIPTOGRAFIA LOCAL ATIVA</span><span id="status-user"></span></footer>
+        </main>
+      </div>
+    </div>
+  </div>
+
+  <dialog id="sync-dialog" class="modal">
+    <form method="dialog" class="modal-close-form"><button class="close-button" aria-label="Fechar">×</button></form>
+    <div class="eyebrow">PROTOCOLO DE CAMPO // INTEGRAÇÃO</div>
+    <h2>SINCRONIZAR C.R.I.S.</h2>
+    <section id="cris-public-import" class="cris-public-import hidden">
+      <h3>IMPORTAR FICHA PÚBLICA</h3>
+      <p>Leitura somente da ficha pública. Você pode atualizar um agente ou adicioná-lo com o nome da ficha do C.R.I.S.; só aplicamos os dados após confirmação.</p>
+      <label for="cris-profile-url">LINK DA FICHA</label>
+      <input id="cris-profile-url" type="url" placeholder="https://crisordemparanormal.com/agente/ID">
+      <label for="cris-import-target">APLICAR AO AGENTE LOCAL</label>
+      <select id="cris-import-target"></select>
+      <div class="modal-actions">
+        <button id="cris-profile-read" type="button" class="secondary-button">[ LER FICHA ]</button>
+        <button id="cris-profile-apply" type="button" class="primary-button hidden">[ APLICAR FICHA ]</button>
+      </div>
+      <div id="cris-profile-preview" class="cris-profile-preview hidden"></div>
+      <p id="cris-profile-message" class="message" aria-live="polite"></p>
+    </section>
+    <p>Importe um objeto JSON com a chave <code>agentes</code>. Exemplo: <code>{"agentes":[{"id":"agente-1","pv":10,"pe":5,"san":60}]}</code></p>
+    <label for="sync-json">PAYLOAD JSON</label>
+    <textarea id="sync-json" rows="8" spellcheck="false" placeholder='{"agentes":[{"id":"agente-1","pv":10,"pe":5,"san":60,"condicoes":[]}]}'></textarea>
+    <div class="modal-actions"><button id="sync-import" class="primary-button">[ VALIDAR E SINCRONIZAR ]</button><button id="sync-copy-example" class="secondary-button">COPIAR EXEMPLO</button></div>
+    <p id="sync-message" class="message" aria-live="polite"></p>
+  </dialog>
+
+  <dialog id="participant-dialog" class="modal">
+    <form method="dialog" class="modal-close-form"><button class="close-button" aria-label="Fechar">×</button></form>
+    <div class="eyebrow">MESTRE // CONTROLE DA CENA</div>
+    <h2>ADICIONAR PARTICIPANTE</h2>
+    <form id="participant-form">
+      <label for="participant-name">NOME</label>
+      <input id="participant-name" name="nome" required>
+      <div class="form-grid">
+        <div><label for="participant-type">TIPO DE ENTIDADE</label><select id="participant-type" name="tipoEntidade"><option value="jogador">Jogador</option><option value="npc">NPC</option><option value="criatura_paranormal">Criatura paranormal</option><option value="ameaca_humana">Ameaça humana</option></select></div>
+        <div><label for="participant-side">LADO</label><select id="participant-side" name="lado"><option value="grupo">Grupo / aliado</option><option value="ameaca">Ameaça</option><option value="neutro">Neutro</option></select></div>
+      </div>
+      <label class="inline-check"><input id="participant-is-npc" type="checkbox"> isNPC</label>
+      <div class="form-grid three">
+        <div><label for="participant-nex">NEX</label><input id="participant-nex" type="number" min="0" value="0"></div>
+        <div><label for="participant-vd">VD (criatura)</label><input id="participant-vd" type="number" min="0" value="0"></div>
+        <div><label for="participant-defense">DEFESA</label><input id="participant-defense" type="number" min="0" value="10"></div>
+      </div>
+      <label for="participant-init">INICIATIVA</label>
+      <input id="participant-init" name="iniciativa" type="number" value="0">
+      <div class="form-grid three">
+        <div><label for="participant-pv">PV ATUAL / MÁX.</label><input id="participant-pv" placeholder="10 / 10"></div>
+        <div><label for="participant-pe">PE ATUAL / MÁX.</label><input id="participant-pe" placeholder="5 / 5"></div>
+        <div><label for="participant-san">SAN ATUAL / MÁX.</label><input id="participant-san" placeholder="10 / 10"></div>
+      </div>
+      <label for="participant-element">ELEMENTO / TRAÇO (OPCIONAL)</label>
+      <input id="participant-element" placeholder="Sangue, Morte, Conhecimento, Energia...">
+      <label for="participant-motivation">MOTIVAÇÃO / DIRETRIZ DO NPC</label>
+      <input id="participant-motivation" placeholder="Ex.: proteger o alvo; cultista determinado a matar">
+      <label for="participant-temperament">TEMPERAMENTO</label>
+      <input id="participant-temperament" placeholder="Ex.: calculista, impulsivo, territorial">
+      <label for="participant-description">DESCRIÇÃO / OBSERVAÇÕES DA FICHA</label>
+      <textarea id="participant-description" rows="2"></textarea>
+      <label for="participant-attributes">ATRIBUTOS // JSON</label>
+      <textarea id="participant-attributes" rows="2" placeholder='{"forca":3,"agilidade":2,"intelecto":1,"presenca":2,"vigor":3}'></textarea>
+      <label for="participant-skills">PERÍCIAS // JSON (LISTA DE OBJETOS COM "nome")</label>
+      <textarea id="participant-skills" rows="2" placeholder='[{"nome":"Fortitude","bonus":10}]'></textarea>
+      <label for="participant-attacks">ATAQUES // JSON (LISTA DE OBJETOS COM "nome")</label>
+      <textarea id="participant-attacks" rows="2" placeholder='[{"nome":"Ataque","bonusAtaque":8,"dano":"2d6","tipoDano":"físico","alcance":"curto"}]'></textarea>
+      <label for="participant-abilities">HABILIDADES // JSON (LISTA DE OBJETOS COM "nome")</label>
+      <textarea id="participant-abilities" rows="2" placeholder='[{"nome":"Habilidade","descricao":"Descreva o efeito e a DT."}]'></textarea>
+      <div class="form-grid">
+        <div><label for="participant-rd">RD GLOBAL</label><input id="participant-rd" type="number" min="0" value="0"></div>
+        <div><label for="participant-resistances">RESISTÊNCIAS // TIPO=VALOR</label><input id="participant-resistances" placeholder="Físico=5, Fogo=10"></div>
+      </div>
+      <label for="participant-vulnerabilities">VULNERABILIDADES // TIPOS DOBRAM O DANO RESTANTE</label>
+      <input id="participant-vulnerabilities" placeholder="Energia, Conhecimento">
+      <label for="participant-immunities">IMUNIDADES // TIPOS ZERAM O DANO</label>
+      <input id="participant-immunities" placeholder="Veneno">
+      <label for="participant-inventory">MOCHILA // ITENS DO CATÁLOGO</label>
+      <input id="participant-inventory" list="official-item-list" placeholder="Nomes separados por vírgula">
+      <datalist id="official-item-list"></datalist>
+      <div class="modal-actions"><button class="primary-button" type="submit">[ ADICIONAR À SESSÃO ]</button></div>
+      <p id="participant-message" class="message" aria-live="polite"></p>
+    </form>
+  </dialog>
+
+  <dialog id="clue-create-dialog" class="modal">
+    <form method="dialog" class="modal-close-form"><button class="close-button" aria-label="Fechar">×</button></form>
+    <div class="eyebrow">MODO DEV // ARQUIVO DE INVESTIGAÇÃO</div>
+    <h2 id="clue-create-heading">ADICIONAR PISTA</h2>
+    <form id="clue-create-form">
+      <label for="clue-create-type">TIPO DA PISTA</label>
+      <select id="clue-create-type" required>
+        <option value="texto">Texto / documento</option>
+        <option value="relatorio">Relatório</option>
+        <option value="imagem">Imagem investigável (frente/verso)</option>
+        <option value="audio">Áudio / transcrição</option>
+        <option value="site">Site investigativo (código HTML)</option>
+        <option value="telefone">Telefone fixo / código secreto</option>
+        <option value="modelo3d">Modelo 3D</option>
+        <option value="mapa3d">Cena tática 3D</option>
+        <option value="fisica">Puzzle de física</option>
+      </select>
+      <label for="clue-create-title">TÍTULO</label>
+      <input id="clue-create-title" required>
+      <label for="clue-create-session">SESSÃO</label>
+      <select id="clue-create-session"></select>
+      <label class="inline-check"><input id="clue-create-hidden" type="checkbox"> Ocultar dos jogadores</label>
+
+      <div id="clue-fields-text">
+        <label for="clue-create-content">CONTEÚDO (TEXTO OU HTML)</label>
+        <textarea id="clue-create-content" rows="6"></textarea>
+      </div>
+      <div id="clue-fields-image" class="hidden">
+        <label for="clue-image-front">IMAGEM DA FRENTE</label><input id="clue-image-front" placeholder="./imagens/frente.jpg">
+        <label for="clue-image-front-text">TRANSCRIÇÃO DA FRENTE</label><textarea id="clue-image-front-text" rows="3"></textarea>
+        <label for="clue-image-back">IMAGEM DO VERSO</label><input id="clue-image-back" placeholder="./imagens/verso.jpg">
+        <label for="clue-image-back-text">TRANSCRIÇÃO DO VERSO</label><textarea id="clue-image-back-text" rows="3"></textarea>
+      </div>
+      <div id="clue-fields-audio" class="hidden">
+        <label for="clue-audio-source">ARQUIVO DE ÁUDIO // URL OU CAMINHO</label><input id="clue-audio-source" placeholder="./audios/gravação.mp3">
+        <label for="clue-audio-duration">DURAÇÃO (OPCIONAL)</label><input id="clue-audio-duration" placeholder="00:18">
+        <label for="clue-audio-transcript">TRANSCRIÇÃO</label><textarea id="clue-audio-transcript" rows="4"></textarea>
+      </div>
+      <div id="clue-fields-site" class="hidden">
+        <label for="clue-site-code">CÓDIGO COMPLETO DO SITE</label>
+        <textarea id="clue-site-code" rows="12" spellcheck="false" placeholder="<!doctype html>..."></textarea>
+        <label for="clue-site-success-page">PISTA AO RESOLVER O PUZZLE DO SITE (OPCIONAL)</label>
+        <select id="clue-site-success-page"></select>
+        <p class="audio-source-help">O código roda isolado. Quando o puzzle for resolvido, use <code>window.parent.postMessage({ type: "cris:puzzle-solved" }, "*")</code> para abrir a pista escolhida.</p>
+      </div>
+      <div id="clue-fields-phone" class="hidden">
+        <label for="clue-phone-number">NÚMERO CORRETO (SOMENTE DÍGITOS)</label><input id="clue-phone-number" inputmode="numeric" pattern="[0-9]{1,20}" placeholder="123456">
+        <label for="clue-phone-action">AO ACERTAR</label>
+        <select id="clue-phone-action"><option value="mensagem">Exibir pista em texto</option><option value="audio">Tocar áudio e exibir nota</option><option value="pagina">Abrir outra página</option></select>
+        <label for="clue-phone-message">PISTA / NOTA</label><textarea id="clue-phone-message" rows="3"></textarea>
+        <label for="clue-phone-audio">ÁUDIO (OPCIONAL)</label><input id="clue-phone-audio" placeholder="./audios/pista.mp3">
+        <label for="clue-phone-page">PÁGINA DE DESTINO</label><select id="clue-phone-page"></select>
+      </div>
+      <div id="clue-fields-model" class="hidden">
+        <label for="clue-model-source">MODELO GLB / GLTF // URL OU CAMINHO</label><input id="clue-model-source" placeholder="./modelos/evidencia.glb">
+        <label for="clue-model-mobile">VERSÃO OTIMIZADA PARA CELULAR (OPCIONAL)</label><input id="clue-model-mobile" placeholder="./modelos/evidencia-mobile.glb">
+      </div>
+      <div id="clue-fields-map3d" class="hidden">
+        <div class="form-grid"><div><label for="clue-map-width">LARGURA DA GRADE</label><input id="clue-map-width" type="number" min="4" value="14"></div><div><label for="clue-map-depth">PROFUNDIDADE DA GRADE</label><input id="clue-map-depth" type="number" min="4" value="10"></div></div>
+      </div>
+      <div id="clue-fields-physics" class="hidden">
+        <p class="audio-source-help">Uma mesa física vazia será criada. Edite elementos e zonas pelo config.js.</p>
+      </div>
+      <div class="modal-actions"><button id="clue-create-save" class="primary-button" type="submit">[ SALVAR PISTA ]</button></div>
+      <p id="clue-create-message" class="message" aria-live="polite"></p>
+    </form>
+  </dialog>
+
+  <dialog id="hotspot-dialog" class="modal">
+    <form method="dialog" class="modal-close-form"><button class="close-button" aria-label="Fechar">×</button></form>
+    <div id="hotspot-eyebrow" class="eyebrow">CONSTRUTOR VISUAL // NOVO PONTO</div>
+    <h2 id="hotspot-heading">CONFIGURAR HOTSPOT</h2>
+    <form id="hotspot-form">
+      <label for="hotspot-title">TÍTULO (OPCIONAL)</label>
+      <input id="hotspot-title" name="title" placeholder="Ex.: Rastro de sangue">
+      <label class="inline-check"><input id="hotspot-hidden" type="checkbox"> Ocultar a pista até revelar no DEV</label>
+      <label class="inline-check"><input id="hotspot-marker-hidden" type="checkbox"> Marcador sem rótulo visível</label>
+      <fieldset class="player-visibility">
+        <legend>VISÍVEL PARA QUAIS JOGADORES?</legend>
+        <p>Sem seleção, todos podem ver. O Mestre sempre pode editar no DEV.</p>
+        <div id="hotspot-players"></div>
+      </fieldset>
+      <label for="hotspot-action">AÇÃO AO CLICAR</label>
+      <select id="hotspot-action" name="action">
+        <option value="mensagem">Exibir pista no terminal</option>
+        <option value="pagina">Abrir outra página</option>
+        <option value="status">Reproduzir som / alterar status</option>
+      </select>
+      <div id="hotspot-message-fields">
+        <label for="hotspot-message">MENSAGEM / PISTA</label>
+        <textarea id="hotspot-message" rows="3" placeholder="O que o agente descobre?"></textarea>
+      </div>
+      <div id="hotspot-page-fields" class="hidden">
+        <label for="hotspot-page">PÁGINA DE DESTINO</label>
+        <select id="hotspot-page"></select>
+      </div>
+      <div id="hotspot-status-fields" class="hidden">
+        <label for="hotspot-status">AGENTE E VALOR (OPCIONAL)</label>
+        <select id="hotspot-status-agent"></select>
+        <select id="hotspot-status-stat"><option value="pv">PV</option><option value="pe">PE</option><option value="san">SAN</option></select>
+        <input id="hotspot-status-value" type="number" placeholder="Novo valor (vazio = apenas som)">
+      </div>
+      <p id="hotspot-form-message" class="message" aria-live="polite"></p>
+      <div class="modal-actions"><button id="hotspot-save" class="primary-button" type="submit">[ SALVAR PONTO ]</button></div>
+    </form>
+  </dialog>
+
+  <dialog id="image-edit-dialog" class="modal">
+    <form method="dialog" class="modal-close-form"><button class="close-button" aria-label="Fechar">×</button></form>
+    <div class="eyebrow">MODO DEV // EVIDÊNCIA VISUAL</div>
+    <h2>ALTERAR IMAGEM</h2>
+    <form id="image-edit-form">
+      <label for="image-edit-source">URL OU CAMINHO DO ARQUIVO</label>
+      <input id="image-edit-source" required placeholder="./imagens/pista.jpg">
+      <label for="image-edit-alt">DESCRIÇÃO DA IMAGEM</label>
+      <input id="image-edit-alt" placeholder="Descrição acessível">
+      <div class="modal-actions"><button class="primary-button" type="submit">[ APLICAR IMAGEM ]</button></div>
+      <p class="message">Use caminho relativo para arquivos do projeto ou URL acessível.</p>
+    </form>
+  </dialog>
+
+  <dialog id="image-sides-dialog" class="modal">
+    <form method="dialog" class="modal-close-form"><button class="close-button" aria-label="Fechar">×</button></form>
+    <div class="eyebrow">MODO DEV // EVIDÊNCIA DOCUMENTAL</div>
+    <h2>EDITAR FRENTE E VERSO</h2>
+    <form id="image-sides-form">
+      <fieldset class="image-side-fields">
+        <legend>FRENTE</legend>
+        <label for="image-front-source">IMAGEM // URL OU CAMINHO</label>
+        <input id="image-front-source" placeholder="./imagens/documento-frente.jpg">
+        <label for="image-front-alt">DESCRIÇÃO DA IMAGEM</label>
+        <input id="image-front-alt" placeholder="Descrição acessível">
+        <label for="image-front-transcript">TRANSCRIÇÃO</label>
+        <textarea id="image-front-transcript" rows="3" placeholder="Texto exibido ao clicar na frente"></textarea>
+      </fieldset>
+      <fieldset class="image-side-fields">
+        <legend>VERSO</legend>
+        <label for="image-back-source">IMAGEM // URL OU CAMINHO</label>
+        <input id="image-back-source" placeholder="./imagens/documento-verso.jpg">
+        <label for="image-back-alt">DESCRIÇÃO DA IMAGEM</label>
+        <input id="image-back-alt" placeholder="Descrição acessível">
+        <label for="image-back-transcript">TRANSCRIÇÃO</label>
+        <textarea id="image-back-transcript" rows="3" placeholder="Texto exibido ao clicar no verso"></textarea>
+      </fieldset>
+      <p class="audio-source-help">Use arquivos do projeto ou URLs HTTPS. Salvar atualiza esta sessão; exporte config.js para persistir.</p>
+      <div class="modal-actions"><button class="primary-button" type="submit">[ SALVAR FRENTE E VERSO ]</button></div>
+      <p id="image-sides-message" class="message" aria-live="polite"></p>
+    </form>
+  </dialog>
+
+  <dialog id="image-transcript-dialog" class="modal">
+    <form method="dialog" class="modal-close-form"><button class="close-button" aria-label="Fechar">×</button></form>
+    <div class="eyebrow">TRANSCRIÇÃO // EVIDÊNCIA DOCUMENTAL</div>
+    <h2 id="image-transcript-title">FRENTE</h2>
+    <form id="image-transcript-form">
+      <p id="image-transcript-readable" class="transcription-text"></p>
+      <textarea id="image-transcript-editor" class="hidden" rows="9" placeholder="Digite ou edite a transcrição..."></textarea>
+      <div class="modal-actions"><button id="image-transcript-save" class="primary-button hidden" type="submit">[ SALVAR TRANSCRIÇÃO ]</button></div>
+      <p id="image-transcript-message" class="message" aria-live="polite"></p>
+    </form>
+  </dialog>
+
+  <dialog id="audio-edit-dialog" class="modal">
+    <form method="dialog" class="modal-close-form"><button class="close-button" aria-label="Fechar">×</button></form>
+    <div class="eyebrow">MODO DEV // ARQUIVO DE ÁUDIO</div>
+    <h2 id="audio-edit-heading">ADICIONAR ÁUDIO</h2>
+    <form id="audio-edit-form">
+      <label for="audio-edit-title">TÍTULO</label>
+      <input id="audio-edit-title" required placeholder="Ex.: Transcrição // Gravação 08">
+      <label for="audio-edit-source">URL OU CAMINHO DO ARQUIVO DE ÁUDIO</label>
+      <input id="audio-edit-source" placeholder="./audios/gravação-08.mp3">
+      <p class="audio-source-help">Coloque o arquivo na pasta do projeto (por exemplo, audios/) e informe o caminho relativo, ou use uma URL HTTPS.</p>
+      <div class="form-grid">
+        <div><label for="audio-edit-duration">DURAÇÃO (OPCIONAL)</label><input id="audio-edit-duration" placeholder="00:18"></div>
+        <div><label for="audio-edit-session">SESSÃO (OPCIONAL)</label><input id="audio-edit-session" placeholder="Sessão 02"></div>
+      </div>
+      <label for="audio-edit-transcript">TRANSCRIÇÃO / NOTA (OPCIONAL)</label>
+      <textarea id="audio-edit-transcript" rows="4" placeholder="Texto exibido abaixo do player"></textarea>
+      <label class="inline-check"><input id="audio-edit-hidden" type="checkbox"> Ocultar dos jogadores até revelar no DEV</label>
+      <fieldset class="player-visibility">
+        <legend>VISÍVEL PARA QUAIS JOGADORES?</legend>
+        <p>Sem seleção, todos podem ver. O Mestre sempre pode editar no DEV.</p>
+        <div id="audio-edit-players"></div>
+      </fieldset>
+      <div class="modal-actions"><button class="primary-button" type="submit">[ SALVAR ÁUDIO ]</button></div>
+      <p id="audio-edit-message" class="message" aria-live="polite"></p>
+    </form>
+  </dialog>
+
+  <dialog id="notice-dialog" class="modal notice-modal">
+    <form method="dialog" class="modal-close-form"><button class="close-button" aria-label="Fechar">×</button></form>
+    <div class="eyebrow">RELATÓRIO DE CAMPO</div>
+    <h2 id="notice-title">DESCOBERTA</h2>
+    <p id="notice-body"></p>
+    <form method="dialog"><button class="primary-button">[ ENTENDIDO ]</button></form>
+  </dialog>
+</body>
+</html>
