@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#080c0c">
-  <title>C.R.I.S. // Terminal de Investigação</title>
+  <title>S.I.O.R. // Sistema Integrado da Ordo Realitas</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
@@ -17,6 +17,7 @@
   <script src="itens_oficiais_ordem.js"></script>
   <script src="session-tactics.js"></script>
   <script src="cris-import.js"></script>
+  <script src="assetsIniciais.js"></script>
   <script defer src="https://cdn.jsdelivr.net/npm/matter-js@0.20.0/build/matter.min.js"></script>
   <script defer src="app.js"></script>
 </head>
@@ -25,7 +26,7 @@
   <div id="app">
     <section id="login-screen" class="login-screen">
       <div class="login-card">
-        <div class="brand-mark">C.R.I.S. <span> // NÚCLEO DE ACESSO</span></div>
+        <div class="brand-mark">S.I.O.R. <span> // SISTEMA INTEGRADO DA ORDO REALITAS</span></div>
         <div class="terminal-label">CONEXÃO SEGURA // ORDO REALITAS</div>
         <h1>IDENTIFIQUE-SE <span>//</span><br>QUEM ESTÁ ACESSANDO O TERMINAL?</h1>
         <form id="login-form">
@@ -46,7 +47,7 @@
 
     <div id="terminal" class="terminal hidden">
       <header class="topbar">
-        <a class="brand" href="#" id="home-link">C.R.I.S.<small>TERMINAL DE INVESTIGAÇÃO</small></a>
+        <a class="brand" href="#" id="home-link">S.I.O.R.<small>SISTEMA INTEGRADO DA ORDO REALITAS</small></a>
         <div class="connection"><i></i> CONEXÃO ATIVA <span id="current-user"></span></div>
         <div class="top-actions">
           <button id="sound-toggle" class="icon-button" title="Ativar/desativar sons" aria-label="Ativar ou desativar sons">♪ <span>SOM</span></button>
@@ -59,7 +60,7 @@
           <div class="sidebar-heading">ARQUIVOS DISPONÍVEIS <span id="page-count">00</span></div>
           <nav id="page-nav" aria-label="Arquivos disponíveis"></nav>
           <div class="agent-panel">
-            <div class="sidebar-heading">MONITOR C.R.I.S. <span class="live"><i></i> LIVE</span></div>
+            <div class="sidebar-heading">MONITOR S.I.O.R. <span class="live"><i></i> LIVE</span></div>
             <div id="agent-list"></div>
             <button id="sync-open" class="sync-button">↻ SINCRONIZAR C.R.I.S.</button>
           </div>
@@ -82,6 +83,16 @@
                 <p id="protocol-message" class="message" aria-live="polite"></p>
               </details>
               <details class="dev-settings">
+                <summary>GERENCIAR AGENTES</summary>
+                <p class="panel-disclaimer">O nome também é o identificador de acesso do agente. Adicionar ou remover atualiza a lista de acesso e a cena tática.</p>
+                <form id="agent-add-form">
+                  <label for="agent-add-name">NOME DO AGENTE</label>
+                  <input id="agent-add-name" name="nome" required maxlength="60" autocomplete="off">
+                  <button type="submit" class="secondary-button">+ ADICIONAR AGENTE</button>
+                </form>
+                <p id="agent-management-message" class="message" aria-live="polite"></p>
+              </details>
+              <details class="dev-settings">
                 <summary>ORGANIZAR PISTAS POR SESSÃO</summary>
                 <p class="panel-disclaimer">Defina a sessão de cada página e pista. Itens marcados ficam fora da visualização dos jogadores; alterações são sincronizadas automaticamente.</p>
                 <div class="clue-organizer-actions">
@@ -89,6 +100,34 @@
                   <button id="clue-add" type="button" class="secondary-button">+ ADICIONAR PISTA</button>
                 </div>
                 <div id="clue-organizer"></div>
+              </details>
+              <details class="dev-settings" open>
+                <summary>HANDOUTS // APRESENTAR PARA A MESA</summary>
+                <p class="panel-disclaimer">Cadastre textos, imagens ou áudios. Apresentar abre o handout nos jogadores conectados; cada um pode fechá-lo individualmente.</p>
+                <form id="handout-form">
+                  <label for="handout-title-input">TÍTULO</label>
+                  <input id="handout-title-input" maxlength="120" required>
+                  <label for="handout-description-input">DESCRIÇÃO</label>
+                  <input id="handout-description-input" maxlength="240">
+                  <label for="handout-text-input">TEXTO / TRANSCRIÇÃO</label>
+                  <textarea id="handout-text-input" rows="4" maxlength="12000"></textarea>
+                  <label for="handout-format-input">FORMATO DO TEXTO</label>
+                  <select id="handout-format-input"><option value="texto">TEXTO</option><option value="codigo">CÓDIGO / DOCUMENTO MONOESPAÇADO</option></select>
+                  <label for="handout-media-input">IMAGEM, ÁUDIO, VÍDEO OU PDF (URL / CAMINHO)</label>
+                  <input id="handout-media-input" maxlength="2048" placeholder="./pistas/documento.jpg">
+                  <button type="submit" class="secondary-button">+ CADASTRAR HANDOUT</button>
+                </form>
+                <div id="handout-list" class="handout-list"></div>
+                <button id="handout-close-all" type="button" class="sync-button">FECHAR HANDOUT PARA TODOS</button>
+                <p id="handout-message" class="message" aria-live="polite"></p>
+              </details>
+              <details class="dev-settings">
+                <summary>SAVE / LOAD DA SESSÃO</summary>
+                <p class="panel-disclaimer">Exporta agentes, participantes, mapas, handouts e progresso da investigação em um arquivo JSON.</p>
+                <button id="session-save-export" type="button" class="sync-button">EXPORTAR SESSÃO (SAVE)</button>
+                <button id="session-save-import-open" type="button" class="sync-button">IMPORTAR SESSÃO (LOAD)</button>
+                <input id="session-save-file" class="hidden" type="file" accept=".json,application/json">
+                <p id="session-save-message" class="message" aria-live="polite"></p>
               </details>
               <button id="participant-add-open" class="sync-button">+ PARTICIPANTE / NPC</button>
               <div id="participant-list" class="participant-list"></div>
@@ -205,6 +244,20 @@
     <textarea id="sync-json" rows="8" spellcheck="false" placeholder='{"agentes":[{"id":"agente-1","pv":10,"pe":5,"san":60,"condicoes":[]}]}'></textarea>
     <div class="modal-actions"><button id="sync-import" class="primary-button">[ VALIDAR E SINCRONIZAR ]</button><button id="sync-copy-example" class="secondary-button">COPIAR EXEMPLO</button></div>
     <p id="sync-message" class="message" aria-live="polite"></p>
+  </dialog>
+
+  <dialog id="handout-dialog" class="handout-dialog" aria-labelledby="handout-display-title">
+    <header class="handout-display-header">
+      <div><span class="eyebrow">TRANSMISSÃO DA MESA // S.I.O.R.</span><h2 id="handout-display-title"></h2></div>
+      <button id="handout-display-close" type="button" class="close-button" aria-label="Fechar handout para mim">×</button>
+    </header>
+    <p id="handout-display-description" class="handout-display-description"></p>
+    <div id="handout-display-media" class="handout-display-media"></div>
+    <div id="handout-display-text" class="handout-display-text"></div>
+    <div class="handout-display-controls">
+      <span>FECHAMENTO INDIVIDUAL // O MESTRE PODE RECOLHER PARA TODOS</span>
+      <div><button id="handout-zoom-out" type="button" class="secondary-button">−</button><button id="handout-zoom-reset" type="button" class="secondary-button">100%</button><button id="handout-zoom-in" type="button" class="secondary-button">+</button></div>
+    </div>
   </dialog>
 
   <dialog id="participant-dialog" class="modal">

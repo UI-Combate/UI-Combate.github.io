@@ -11,6 +11,9 @@ const BINARY_MEDIA_TYPES = new Set([
   "model/gltf-binary",
   "model/gltf+json"
 ]);
+const MEDIA_URL_FIELDS = new Set([
+  "src", "modelo", "modeloMobile", "imagem", "imagemFrente", "imagemVerso", "video", "audio"
+]);
 
 function allowedOriginFrom(env) {
   const configured = String(env.ALLOWED_ORIGIN || "").trim();
@@ -29,7 +32,7 @@ function corsHeaders(origin) {
   return {
     "Access-Control-Allow-Origin": origin,
     "Access-Control-Allow-Methods": "GET, POST, PUT, OPTIONS",
-    "Access-Control-Allow-Headers": "Accept, Authorization, Content-Type, Range",
+    "Access-Control-Allow-Headers": "Accept, Authorization, Content-Type, Range, X-Campaign-Client",
     "Access-Control-Expose-Headers": "Accept-Ranges, Content-Length, Content-Range, Content-Type",
     "Cross-Origin-Resource-Policy": "cross-origin",
     "Vary": "Origin"
@@ -58,6 +61,69 @@ function allowedAssetHosts(env) {
     .split(",")
     .map(host => host.trim().toLowerCase())
     .filter(Boolean));
+}
+
+function safeAssetHostname(hostname) {
+  const normalized = hostname.toLowerCase();
+  const isIpAddress = normalized.includes(":") || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(normalized);
+  return normalized !== "localhost" && !normalized.endsWith(".localhost") && !isIpAddress;
+}
+
+function mediaHostsFromCampaign(campaign) {
+  const hosts = new Set();
+  function visit(value, field = "") {
+    if (Array.isArray(value)) {
+      value.forEach(item => visit(item));
+      return;
+    }
+    if (value && typeof value === "object") {
+      Object.entries(value).forEach(([key, child]) => visit(child, key));
+      return;
+    }
+    if (typeof value !== "string" || !MEDIA_URL_FIELDS.has(field)) return;
+    try {
+      const url = new URL(value);
+      if (url.protocol === "https:" && !url.username && !url.password && !url.port &&
+          safeAssetHostname(url.hostname)) hosts.add(url.hostname.toLowerCase());
+    } catch {
+      return;
+    }
+  }
+  visit(campaign);
+  return [...hosts].sort();
+}
+
+function tokenPositionUpdates(previous, next) {
+  if (!previous || !Array.isArray(previous.PAGINAS) || !Array.isArray(next.PAGINAS)) return null;
+  const withoutPositions = campaign => {
+    const copy = JSON.parse(JSON.stringify(campaign));
+    copy.PAGINAS.forEach(page => {
+      if (page && page.tipo === "mapa_3d" && Array.isArray(page.tokens)) page.tokens.forEach(token => {
+        if (!token || typeof token !== "object") return;
+        delete token.x;
+        delete token.z;
+      });
+    });
+    return JSON.stringify(copy);
+  };
+  if (withoutPositions(previous) !== withoutPositions(next)) return null;
+
+  const updates = [];
+  next.PAGINAS.filter(page => page && page.tipo === "mapa_3d" && Array.isArray(page.tokens)).forEach(page => {
+    const previousPage = previous.PAGINAS.find(item => item && item.id === page.id);
+    if (!previousPage || !Array.isArray(previousPage.tokens)) return;
+    page.tokens.forEach(token => {
+      if (!token || typeof token !== "object") return;
+      const key = token.participanteId || token.id;
+      const oldToken = previousPage.tokens.find(item => item && (item.participanteId || item.id) === key);
+      const x = Number(token.x);
+      const z = Number(token.z);
+      if (!key || !oldToken || !Number.isFinite(x) || !Number.isFinite(z) ||
+          (Number(oldToken.x) === x && Number(oldToken.z) === z)) return;
+      updates.push({ pageId: page.id, participantId: String(key), x, z });
+    });
+  });
+  return updates.length ? updates : null;
 }
 
 function isAllowedMediaType(value) {
@@ -164,7 +230,7 @@ async function handleSheet(request, env, origin) {
   return jsonResponse(document, 200, origin);
 }
 
-async function handleAsset(request, env, origin) {
+async function handleAsset(request, env, origin, campaignHosts = []) {
   const requestUrl = new URL(request.url);
   const source = requestUrl.searchParams.get("url");
   if (!source) return jsonResponse({ error: "Informe a URL HTTPS da mídia." }, 400, origin);
@@ -177,10 +243,8 @@ async function handleAsset(request, env, origin) {
   }
   const hostAllowlist = allowedAssetHosts(env);
   const hostname = assetUrl.hostname.toLowerCase();
-  const isIpAddress = hostname.includes(":") || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(hostname);
   if (assetUrl.protocol !== "https:" || assetUrl.username || assetUrl.password || assetUrl.port ||
-      hostname === "localhost" || hostname.endsWith(".localhost") || isIpAddress ||
-      !hostAllowlist.has(hostname)) {
+      !safeAssetHostname(hostname) || (!hostAllowlist.has(hostname) && !campaignHosts.includes(hostname))) {
     return jsonResponse({ error: "O domínio da mídia não está na lista permitida do Worker." }, 403, origin);
   }
 
@@ -243,6 +307,26 @@ export class CampaignRoom {
     let data;
     try { data = JSON.parse(message); } catch { return; }
 
+    if (data.type === "authenticate-player" && typeof data.username === "string" &&
+        typeof data.participantId === "string") {
+      const campaign = await this.state.storage.get("campaign");
+      const agent = campaign?.AGENTES?.find(item =>
+        item.id === data.participantId && item.nome === data.username);
+      if (!campaign?.USUARIOS_PERMITIDOS?.includes(data.username) ||
+          data.username === "Mestre" || !agent) {
+        socket.close(1008, "Identidade de jogador inválida.");
+        return;
+      }
+      socket.serializeAttachment({
+        master: false,
+        username: data.username,
+        participantId: data.participantId,
+        lastFlashlightUpdateAt: 0
+      });
+      socket.send(JSON.stringify({ type: "player-authenticated", participantId: data.participantId }));
+      return;
+    }
+
     if (data.type === "authenticate" && typeof data.token === "string") {
       const request = new Request("https://campaign-room/auth", {
         headers: { Authorization: `Bearer ${data.token}` }
@@ -263,6 +347,87 @@ export class CampaignRoom {
     const attachment = socket.deserializeAttachment();
     const authenticated = attachment?.master === true &&
       Number.isFinite(attachment.expiresAt) && attachment.expiresAt > Date.now();
+    const playerAuthenticated = attachment?.master === false &&
+      typeof attachment.username === "string" && typeof attachment.participantId === "string";
+    if (data.type === "flashlight-toggle" && (authenticated || playerAuthenticated)) {
+      if (typeof data.pageId !== "string" || !data.pageId || data.pageId.length > 128 ||
+          typeof data.participantId !== "string" || data.participantId.length > 128 ||
+          typeof data.active !== "boolean") return;
+      if (playerAuthenticated && data.participantId !== attachment.participantId) {
+        socket.close(1008, "Jogador só pode controlar a própria lanterna.");
+        return;
+      }
+      const now = Date.now();
+      if (now - (Number(attachment.lastFlashlightUpdateAt) || 0) < MIN_TOKEN_BROADCAST_INTERVAL_MS) return;
+      const campaign = await this.state.storage.get("campaign");
+      const agent = campaign?.AGENTES?.find(item => item.id === data.participantId);
+      const page = campaign?.PAGINAS?.find(item => item.id === data.pageId && item.tipo === "mapa_3d");
+      if (!agent || (playerAuthenticated && agent.nome !== attachment.username) || !page) return;
+      page.tokens ||= [];
+      let token = page.tokens.find(item => item.participanteId === data.participantId);
+      if (!token) {
+        if (!Number.isFinite(data.x) || !Number.isFinite(data.z) ||
+            Math.abs(data.x) > 10000 || Math.abs(data.z) > 10000) return;
+        token = {
+          participanteId: data.participantId,
+          x: data.x,
+          z: data.z,
+          cor: "#79b58a",
+          luzRaio: 0
+        };
+        page.tokens.push(token);
+      }
+      token.lanterna = { ...(token.lanterna || {}), ativa: data.active };
+      await this.state.storage.put("campaign", campaign);
+      attachment.lastFlashlightUpdateAt = now;
+      socket.serializeAttachment(attachment);
+      const update = JSON.stringify({
+        type: "flashlight-toggle",
+        pageId: data.pageId,
+        participantId: data.participantId,
+        active: data.active
+      });
+      this.state.getWebSockets().forEach(client => {
+        if (client === socket) return;
+        try { client.send(update); }
+        catch { client.close(1011, "Falha ao transmitir estado da lanterna."); }
+      });
+      return;
+    }
+    if (data.type === "handout-present" || data.type === "handout-close") {
+      if (!authenticated) {
+        socket.close(1008, "Autenticação do Mestre necessária para transmitir handouts.");
+        return;
+      }
+      let handoutId;
+      if (data.type === "handout-present") {
+        if (typeof data.handoutId !== "string" || !data.handoutId || data.handoutId.length > 128) return;
+        const campaign = await this.state.storage.get("campaign");
+        const handout = campaign?.HANDOUTS?.find(item => item.id === data.handoutId);
+        if (!handout) return;
+        await this.state.storage.put("active-handout", data.handoutId);
+        campaign.SESSION_STATE ||= {};
+        const released = Array.isArray(campaign.SESSION_STATE.releasedHandouts)
+          ? campaign.SESSION_STATE.releasedHandouts
+          : [];
+        if (!released.includes(data.handoutId)) {
+          campaign.SESSION_STATE.releasedHandouts = [...released, data.handoutId].slice(-500);
+          await this.state.storage.put("campaign", campaign);
+        }
+        handoutId = data.handoutId;
+      } else {
+        await this.state.storage.delete("active-handout");
+      }
+      const update = JSON.stringify(data.type === "handout-present"
+        ? { type: "handout-present", handoutId }
+        : { type: "handout-close" });
+      this.state.getWebSockets().forEach(client => {
+        if (client === socket) return;
+        try { client.send(update); }
+        catch { client.close(1011, "Falha ao transmitir handout."); }
+      });
+      return;
+    }
     if (data.type !== "token-position" || !authenticated) {
       if (data.type === "token-position") socket.close(1008, "Autenticação do Mestre necessária.");
       return;
@@ -323,6 +488,33 @@ export class CampaignRoom {
         headers: { ...headers, "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" }
       });
     }
+    if (url.pathname === "/handout/active" && request.method === "GET") {
+      const requestedId = url.searchParams.get("id");
+      const activeId = await this.state.storage.get("active-handout");
+      if (!requestedId || requestedId !== activeId) {
+        return Response.json({ error: "Nenhum handout ativo com esse identificador." }, {
+          status: 404,
+          headers: { ...headers, "Cache-Control": "no-store" }
+        });
+      }
+      const campaign = await this.state.storage.get("campaign");
+      const handout = campaign?.HANDOUTS?.find(item => item.id === activeId);
+      if (!handout) {
+        return Response.json({ error: "O handout ativo não existe mais na campanha." }, {
+          status: 404,
+          headers: { ...headers, "Cache-Control": "no-store" }
+        });
+      }
+      return Response.json({ handout }, {
+        headers: { ...headers, "Cache-Control": "no-store" }
+      });
+    }
+    if (url.pathname === "/asset-hosts" && request.method === "GET") {
+      const campaign = await this.state.storage.get("campaign");
+      return Response.json({ hosts: mediaHostsFromCampaign(campaign) }, {
+        headers: { "Cache-Control": "no-store" }
+      });
+    }
 
     if (url.pathname === "/campaign" && request.method === "PUT") {
       let campaign;
@@ -350,9 +542,15 @@ export class CampaignRoom {
         });
       }
       delete campaign.SENHA_MESTRE;
+      const previousCampaign = await this.state.storage.get("campaign");
       await this.state.storage.put("campaign", campaign);
+      await this.state.storage.put("asset-hosts", mediaHostsFromCampaign(campaign));
       const revision = Date.now();
-      const message = JSON.stringify({ type: "campaign-updated", revision });
+      const publisherId = String(request.headers.get("X-Campaign-Client") || "").slice(0, 128);
+      const positionUpdates = tokenPositionUpdates(previousCampaign, campaign);
+      const message = JSON.stringify(positionUpdates
+        ? { type: "token-positions", revision, publisherId, updates: positionUpdates }
+        : { type: "campaign-updated", revision, publisherId });
       this.state.getWebSockets().forEach(socket => {
         try { socket.send(message); } catch { socket.close(1011, "Falha ao notificar atualização"); }
       });
@@ -391,6 +589,27 @@ export default {
     if (pathname === "/api/campaign" && request.method === "GET") {
       const id = env.CAMPAIGN_ROOM.idFromName("campaign");
       const roomRequest = new Request("https://campaign-room/campaign", { headers: { Origin: allowedOrigin } });
+      const response = await env.CAMPAIGN_ROOM.get(id).fetch(roomRequest);
+      if (!response.ok) return response;
+      const authenticatedMaster = await verifySession(request, env.SESSION_SECRET);
+      if (request.headers.has("Authorization") && !authenticatedMaster) {
+        return jsonResponse({ error: "Sessão do Mestre inválida ou expirada. Entre novamente." }, 401, allowedOrigin);
+      }
+      if (authenticatedMaster) return response;
+      const result = await response.json();
+      if (result.campaign && typeof result.campaign === "object") {
+        delete result.campaign.HANDOUTS;
+        if (result.campaign.SESSION_STATE && typeof result.campaign.SESSION_STATE === "object") {
+          delete result.campaign.SESSION_STATE.releasedHandouts;
+        }
+      }
+      return jsonResponse(result, response.status, allowedOrigin);
+    }
+    if (pathname === "/api/handout/active" && request.method === "GET") {
+      const id = env.CAMPAIGN_ROOM.idFromName("campaign");
+      const roomUrl = new URL("https://campaign-room/handout/active");
+      roomUrl.search = new URL(request.url).search;
+      const roomRequest = new Request(roomUrl, { headers: { Origin: allowedOrigin } });
       return env.CAMPAIGN_ROOM.get(id).fetch(roomRequest);
     }
     if (pathname === "/api/campaign" && request.method === "PUT") {
@@ -412,7 +631,29 @@ export default {
     }
     if (request.method !== "GET") return jsonResponse({ error: "Método não permitido." }, 405, allowedOrigin);
     if (pathname === "/api/cris-sheet") return handleSheet(request, env, allowedOrigin);
-    if (pathname === "/api/asset") return handleAsset(request, env, allowedOrigin);
+    if (pathname === "/api/asset") {
+      const id = env.CAMPAIGN_ROOM.idFromName("campaign");
+      let hostResponse;
+      try {
+        hostResponse = await env.CAMPAIGN_ROOM.get(id).fetch("https://campaign-room/asset-hosts");
+      } catch {
+        return jsonResponse({ error: "Não foi possível consultar os hosts de mídia autorizados pela campanha." }, 502, allowedOrigin);
+      }
+      if (!hostResponse.ok) {
+        return jsonResponse({ error: "O Worker não conseguiu carregar os hosts de mídia da campanha." }, 502, allowedOrigin);
+      }
+      let campaignHosts;
+      try {
+        const result = await hostResponse.json();
+        if (!Array.isArray(result.hosts) || !result.hosts.every(host => typeof host === "string")) {
+          throw new TypeError("Lista de hosts inválida.");
+        }
+        campaignHosts = result.hosts;
+      } catch {
+        return jsonResponse({ error: "O Worker retornou uma lista de hosts de mídia inválida." }, 502, allowedOrigin);
+      }
+      return handleAsset(request, env, allowedOrigin, campaignHosts);
+    }
     return jsonResponse({ error: "Rota não encontrada." }, 404, allowedOrigin);
   }
 };

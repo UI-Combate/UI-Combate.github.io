@@ -14,8 +14,9 @@ window.CRIS_CONFIG = {
   // Fallback sem Worker: a chave de cliente é pública; restrinja-a ao domínio do Pages e à API do Firestore.
   // Para usar o Worker, configure FIREBASE_API_KEY como segredo do Cloudflare; não coloque segredos neste arquivo.
   CRIS_PUBLIC_API_KEY: "AIzaSyADXkE6U5j_hlSRxK3nfqyylmPXgUeGWsQ",
-  // Para mídia HTTPS externa sem CORS: preencha CRIS_API_PROXY_URL e adicione o hostname em ALLOWED_ASSET_HOSTS no wrangler.jsonc.
-  // O Worker aceita imagens, áudio, vídeo e modelos GLB até o limite configurado; use assets do repositório para maior previsibilidade.
+  // URLs HTTPS usadas como imagem/áudio/vídeo/modelo no DEV têm o hostname autorizado automaticamente após a sincronização do Mestre.
+  // ALLOWED_ASSET_HOSTS no wrangler.jsonc continua como allowlist fixa opcional; assets locais do repositório não precisam dela.
+  // O Worker aceita imagens, áudio, vídeo e modelos GLB até o limite configurado; use GLB autocontido para modelos 3D remotos.
   // Iframes/sites arbitrários e bibliotecas externas continuam sujeitos às políticas próprias do navegador e do servidor.
   // NPCs da cena podem ter rd (redução global), resistencias:{Físico:5}, vulnerabilidades:["Energia"] e imunidades:["Veneno"].
   // A calculadora zera imunidades, subtrai RD + resistência do tipo e dobra o restante em vulnerabilidades ou vantagem elemental.
@@ -33,6 +34,8 @@ window.CRIS_CONFIG = {
   },
   // Sessões agrupam pistas. Oculto:true esconde todas as páginas e pistas dessa sessão para jogadores.
   SESSOES: [],
+  HANDOUTS: [],
+  SESSION_STATE: { releasedHandouts: [] },
   AGENTES: [
     { id: "agente-x", nome: "AgenteX", fichaUrl: "", pv: 12, pvMax: 15, pe: 4, peMax: 5, san: 65, sanMax: 80, condicoes: ["Machucado"], pesoAtual: 6, pesoMax: 10, inventario: [{ nome: "Pistola", quantidade: 1, peso: 1 }, { nome: "Lanterna Tática", quantidade: 1, peso: 1 }] },
     { id: "agente-y", nome: "AgenteY", fichaUrl: "", pv: 18, pvMax: 18, pe: 6, peMax: 8, san: 72, sanMax: 80, condicoes: [], pesoAtual: 4, pesoMax: 12, inventario: [{ nome: "Kit de Medicina", quantidade: 1, peso: 2 }] },
@@ -83,11 +86,12 @@ window.CRIS_CONFIG = {
   // Modelos GLB e seus arquivos de mídia usam o Worker quando configurado e o hostname de origem estiver na allowlist.
   // O exemplo "reliquia" abaixo usa um GLB público de demonstração e aceita órbita/zoom.
   // Site com puzzle: configure paginaAoResolver:"reliquia" e, ao resolver, envie window.parent.postMessage({type:"cris:puzzle-solved"},"*").
-  // Mapa 3D: tokens usam x/z na grade, luzRaio, lanterna e vídeo opcional .webm/.mp4.
+  // Mapa 3D: tokens usam x/z na grade, lanterna.ativa/excecaoBlecaute e vídeo opcional .webm/.mp4.
   // Um token pode usar imagem:"./tokens/agente.png" e imagemAltura:1.45; PNGs ficam sempre voltados para a câmera.
   // Piso do mapa: piso:{modo:"tile"|"mapa",imagem:"./mapas/piso.png",celulas:[{gx:2,gz:3,imagem:"./mapas/lama.png"}]}.
   // Estruturas: paredes:[{id:"parede-1",x:0.5,z:1.5,orientacao:"x"|"z",tipo:"parede"|"porta"|"janela",aberta:false,altura:2.4,imagem:"./mapas/parede.png",fundoPreto:0.15}].
-  // Paredes e portas fechadas bloqueiam luz; portas abertas deixam a passagem livre; janelas são aberturas sem bloqueio.
+  // Paredes/portas fechadas e props3d com impactaLuz:true bloqueiam luz; porta aberta e janela deixam a luz passar.
+  // Iluminações usam excecaoBlecaute:true para permanecerem ativas quando page.blecaute estiver ligado.
   // Névoa persistente: nevoa:{ativa:true,tipo:"baixa"|"espessa",cor:"#87938b",densidade:0.025,altura:0.65}.
   // Fumaças pontuais removíveis pelo Mestre: fumacas:[{id:"granada-1",x:2,z:-1,raio:1.8,altura:0.8,cor:"#a3aaa1"}].
   PAGINAS: [
@@ -96,7 +100,7 @@ window.CRIS_CONFIG = {
       tipo: "texto",
       titulo: "TERMINAL DE INVESTIGAÇÃO",
       subtitulo: "NÚCLEO DE OPERAÇÕES // ACESSO AUTORIZADO",
-      conteudo: "<p>Bem-vindo ao terminal C.R.I.S., <strong>{{usuario}}</strong>.</p><p>Selecione um arquivo no índice para consultar os materiais da investigação. Dados de agentes sincronizam entre abas deste navegador.</p><div class=\"callout\">{{PROTOCOLO_ATIVO}}</div>",
+      conteudo: "<p>Bem-vindo ao S.I.O.R., <strong>{{usuario}}</strong>.</p><p>Sistema Integrado da Ordo Realitas // Selecione um arquivo no índice para consultar os materiais da investigação. Dados de agentes sincronizam entre abas deste navegador.</p><div class=\"callout\">{{PROTOCOLO_ATIVO}}</div>",
       blocos: [
         { tipo: "log", titulo: "TRANSCRIÇÃO // GRAVAÇÃO 07", duracao: "00:18", texto: "«A porta estava trancada por dentro. Mesmo assim, ouvimos alguém chamar nosso nome do corredor.»" },
         { tipo: "imagem", titulo: "EVIDÊNCIA FOTOGRÁFICA // 01", src: "https://images.unsplash.com/photo-1518709268805-4e9042af9f23?auto=format&fit=crop&w=1200&q=80", alt: "Floresta escura sob neblina", legenda: "Localização aproximada: Estrada municipal 13 // 02:14" }
@@ -150,8 +154,10 @@ window.CRIS_CONFIG = {
       largura: 820,
       altura: 520,
       grade: { largura: 14, profundidade: 10, tamanho: 1 },
+      blecaute: false,
       piso: { modo: "tile", imagem: "", celulas: [] },
       paredes: [],
+      props3d: [],
       nevoa: { ativa: false, tipo: "baixa", cor: "#87938b", densidade: 0.025, altura: 0.65 },
       fumacas: [],
       iluminacoes: [
@@ -162,7 +168,7 @@ window.CRIS_CONFIG = {
         { participanteId: "agente-x", x: -3, z: 2, cor: "#79b58a", luzRaio: 2.4, lanterna: { ativa: true, direcao: 0.5, alcance: 6, angulo: 0.55 } },
         { participanteId: "agente-y", x: -2, z: 3, cor: "#8ba6cf", luzRaio: 1.8 },
         { participanteId: "agente-z", x: -4, z: 3, cor: "#bd8fc7", luzRaio: 1.4 },
-        { participanteId: "cultista-01", x: 3, z: -1, cor: "#c27b68", luzRaio: 1.1, lanterna: { ativa: true, direcao: 3.14, alcance: 5, angulo: 0.65 } },
+        { participanteId: "cultista-01", x: 3, z: -1, cor: "#c27b68", luzRaio: 1.1, lanterna: { ativa: false, direcao: 3.14, alcance: 5, angulo: 0.65 } },
         { id: "vulto-oculto", participanteId: "criatura-01", nome: "Presença não identificada", oculto: true, x: 4, z: 2, cor: "#8f5365", luzRaio: 0.5, video: "" }
       ],
       bloqueio: null

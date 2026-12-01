@@ -3,15 +3,17 @@
 
   let config = window.CRIS_CONFIG;
   if (!config || !Array.isArray(config.PAGINAS) || !Array.isArray(config.USUARIOS_PERMITIDOS)) {
-    throw new Error("Configuração C.R.I.S. inválida. Verifique config.js.");
+    throw new Error("Configuração S.I.O.R. inválida. Verifique config.js.");
   }
   const campaignSync = {
     base: "", token: "", socket: null, error: "", reconnectTimer: null,
     autoPublishTimer: null, applyingRemote: false, loaded: false, ready: false,
-    lastTokenBroadcastAt: 0
+    lastTokenBroadcastAt: 0, playerAuthenticated: false, pendingFlashlights: new Map(),
+    clientId: window.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(36).slice(2)}`
   };
   const LIVE_TOKEN_BROADCAST_INTERVAL_MS = 100;
   const storageKeys = { status: "cris-agent-status-v1", sound: "cris-sound-enabled", protocol: "cris-home-protocol-v1" };
+  const mapNameStorageKey = "cris-map-token-names-v1";
   if (String(config.CRIS_API_PROXY_URL || "").trim()) {
     try {
       campaignSync.base = window.CRISImport.normalizeProxyBase(config.CRIS_API_PROXY_URL);
@@ -73,6 +75,10 @@
   const $ = (selector, root = document) => root.querySelector(selector);
   const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
   const pages = config.PAGINAS;
+  config.HANDOUTS = Array.isArray(config.HANDOUTS) ? config.HANDOUTS : [];
+  config.SESSION_STATE = config.SESSION_STATE && typeof config.SESSION_STATE === "object"
+    ? config.SESSION_STATE
+    : {};
   config.SESSOES = Array.isArray(config.SESSOES) ? config.SESSOES.map(item =>
     typeof item === "string" ? { id: `sessao-${item}`, nome: item, oculto: false } : item
   ).filter(item => item && typeof item.nome === "string") : [];
@@ -85,6 +91,18 @@
   const session = { user: null, master: false, pageId: null, previousPageId: null, imageSide: "frente", dev: false, builder: false, mapPlacingLight: false, unlocked: new Set(), sequence: [], patternVisited: new Set() };
   const audio = { enabled: localStorage.getItem(storageKeys.sound) !== "false", context: null };
   const revealedContent = loadRevealedContent();
+  if (Array.isArray(config.SESSION_STATE.revealedContent)) {
+    revealedContent.clear();
+    config.SESSION_STATE.revealedContent
+      .filter(value => typeof value === "string")
+      .forEach(value => revealedContent.add(value));
+    localStorage.setItem(revealStorageKey, JSON.stringify([...revealedContent]));
+  }
+  if (Array.isArray(config.SESSION_STATE.unlockedPages)) {
+    config.SESSION_STATE.unlockedPages
+      .filter(value => typeof value === "string")
+      .forEach(value => session.unlocked.add(value));
+  }
   let raidPlan = loadRaidPlan();
   let npcResponseHistory = loadNpcResponseHistory();
   let currentNpcProposal = null;
@@ -99,6 +117,8 @@
   let pendingCreatureBalance = null;
   let pendingCrisProfile = null;
   let pendingAudioEdit = null;
+  let presentedHandoutId = null;
+  let handoutZoom = 1;
   let physicsFrame = null;
   let mapRuntime = null;
   let sequenceTimeout = null;
@@ -224,6 +244,18 @@
   function secretKey(pageId, itemId) { return `${pageId}::${itemId}`; }
   function isSecretRevealed(pageId, itemId) { return revealedContent.has(secretKey(pageId, itemId)); }
   function canManageSecrets() { return session.master && session.dev; }
+  function saveInvestigationProgress() {
+    localStorage.setItem(revealStorageKey, JSON.stringify([...revealedContent]));
+    if (!session.master) return;
+    config.SESSION_STATE = {
+      ...(config.SESSION_STATE || {}),
+      revealedContent: [...revealedContent],
+      unlockedPages: [...session.unlocked],
+      releasedHandouts: Array.isArray(config.SESSION_STATE?.releasedHandouts)
+        ? [...new Set(config.SESSION_STATE.releasedHandouts.filter(value => typeof value === "string"))]
+        : []
+    };
+  }
   function scheduleCampaignPublish() {
     if (!campaignSync.ready || !session.master || !campaignSync.token || campaignSync.applyingRemote) return;
     clearTimeout(campaignSync.autoPublishTimer);
@@ -256,6 +288,80 @@
     if (mapRuntime?.pageId === message.pageId && mapRuntime.updateTokenPosition) {
       mapRuntime.updateTokenPosition(message.participantId, message.x, message.z);
       liveTokenPositions.get(message.pageId).delete(message.participantId);
+    }
+  }
+  function applyTokenPositionUpdates(updates) {
+    if (!Array.isArray(updates)) return;
+    campaignSync.applyingRemote = true;
+    try {
+      updates.forEach(update => {
+        if (!update || typeof update.pageId !== "string" || typeof update.participantId !== "string" ||
+            !Number.isFinite(update.x) || !Number.isFinite(update.z)) return;
+        const page = pages.find(item => item.id === update.pageId && item.tipo === "mapa_3d");
+        if (!page) return;
+        page.tokens ||= [];
+        let token = page.tokens.find(item => item.participanteId === update.participantId);
+        if (!token) {
+          token = { participanteId: update.participantId, cor: "#79b58a", luzRaio: 0.8 };
+          page.tokens.push(token);
+        }
+        function applyFlashlightUpdate(message) {
+          if (!message || typeof message.pageId !== "string" ||
+              typeof message.participantId !== "string" || typeof message.active !== "boolean") return;
+          const page = pages.find(item => item.id === message.pageId && item.tipo === "mapa_3d");
+          if (!page) return;
+          campaignSync.applyingRemote = true;
+          try {
+            page.tokens ||= [];
+            let token = page.tokens.find(item => item.participanteId === message.participantId);
+            if (!token) {
+              const participant = sessionManager.getParticipantes().find(item => item.id === message.participantId);
+              const position = mapRuntime?.pageId === page.id
+                ? mapRuntime.getTokenPosition?.(message.participantId)
+                : null;
+              token = {
+                participanteId: message.participantId,
+                nome: participant?.nome || message.participantId,
+                x: position?.x || 0,
+                z: position?.z || 0,
+                cor: "#79b58a",
+                luzRaio: 0
+              };
+              page.tokens.push(token);
+            }
+            token.lanterna = { ...(token.lanterna || {}), ativa: message.active };
+            if (mapRuntime?.pageId === page.id) mapRuntime.setFlashlight?.(message.participantId, message.active);
+          } finally {
+            campaignSync.applyingRemote = false;
+          }
+        }
+        function sendFlashlightToggle(page, token, active) {
+          const participantId = token.participanteId;
+          token.lanterna = { ...(token.lanterna || {}), ativa: Boolean(active) };
+          mapRuntime?.setFlashlight?.(participantId, Boolean(active));
+          if (session.master) {
+            scheduleCampaignPublish();
+            return;
+          }
+          campaignSync.pendingFlashlights.set(participantId, {
+            type: "flashlight-toggle",
+            pageId: page.id,
+            participantId,
+            active: Boolean(active),
+            x: Number(token.x) || 0,
+            z: Number(token.z) || 0
+          });
+          if (campaignSync.playerAuthenticated && campaignSync.socket?.readyState === 1) {
+            campaignSync.socket.send(JSON.stringify(campaignSync.pendingFlashlights.get(participantId)));
+            campaignSync.pendingFlashlights.delete(participantId);
+          }
+        }
+        token.x = update.x;
+        token.z = update.z;
+        if (mapRuntime?.pageId === page.id) mapRuntime.updateTokenPosition(update.participantId, update.x, update.z);
+      });
+    } finally {
+      campaignSync.applyingRemote = false;
     }
   }
   function applyQueuedLiveTokenPositions(pageId) {
@@ -301,7 +407,7 @@
     const key = secretKey(pageId, itemId);
     if (revealedContent.has(key)) revealedContent.delete(key);
     else revealedContent.add(key);
-    localStorage.setItem(revealStorageKey, JSON.stringify([...revealedContent]));
+    saveInvestigationProgress();
     syncDedicatedPages(pageId, itemId);
     renderNavigation();
     const currentPage = pages.find(page => page.id === session.pageId);
@@ -483,13 +589,17 @@
     });
     $("#page-count").textContent = String(available.length).padStart(2, "0");
     let previousSession = null;
+    let lockedContentNumber = 0;
     nav.innerHTML = available.map(page => {
       const sessionName = page.sessao?.trim() || "SEM SESSÃO";
       const locked = page.bloqueio && page.bloqueio.tipo !== "restrito_usuarios" && !session.unlocked.has(page.id);
       const active = page.id === session.pageId;
+      const title = locked && !session.master
+        ? `CONTEÚDO BLOQUEADO // NÚMERO (${++lockedContentNumber})`
+        : page.titulo;
       const heading = sessionName !== previousSession ? `<div class="nav-session-heading">${escapeHtml(sessionName)}</div>` : "";
       previousSession = sessionName;
-      return `${heading}<button class="nav-item ${active ? "active" : ""}" data-page="${escapeHtml(page.id)}"><span class="nav-icon">${locked ? "▣" : "›"}</span><span>${escapeHtml(page.titulo)}</span>${locked ? '<span class="lock-mark">LOCK</span>' : ""}</button>`;
+      return `${heading}<button class="nav-item ${active ? "active" : ""}" data-page="${escapeHtml(page.id)}"><span class="nav-icon">${locked ? "▣" : "›"}</span><span>${escapeHtml(title)}</span>${locked ? '<span class="lock-mark">LOCK</span>' : ""}</button>`;
     }).join("");
     nav.onclick = event => {
       const button = event.target.closest("[data-page]");
@@ -513,6 +623,7 @@
       if (answer === null) return;
       if (answer.trim().toLocaleLowerCase("pt-BR") === String(lock.senha).toLocaleLowerCase("pt-BR")) {
         session.unlocked.add(id);
+        saveInvestigationProgress();
         openPage(id);
       } else showNotice("ACESSO NEGADO", "Chave inválida. A tentativa foi registrada.");
       return;
@@ -559,6 +670,7 @@
       if (isCorrectPrefix && session.sequence.length === expected.length) {
         clearSequenceTimers();
         session.unlocked.add(page.id);
+        saveInvestigationProgress();
         feedback.textContent = "PADRÃO ACEITO // ACESSO LIBERADO";
         setTimeout(() => openPage(page.id), 300);
         return;
@@ -719,10 +831,28 @@
     const builder = session.master && session.dev
       ? `<button id="builder-toggle" class="secondary-button">${session.builder ? "SAIR DO CONSTRUTOR" : "+ ADICIONAR PONTO"}</button><button id="export-config" class="secondary-button">EXPORTAR CONFIG.JS</button>`
       : "";
-    return `<div class="model-focus-view"><div class="model-focus-toolbar"><button type="button" class="secondary-button" data-focus-exit>[ VOLTAR AO TERMINAL ]</button><strong>${escapeHtml(page.titulo)}</strong>${builder}</div><div class="model-frame"><model-viewer id="model-viewer" src="${escapeHtml(modelSource)}" alt="${escapeHtml(page.titulo)}" loading="eager" reveal="auto" camera-controls interaction-prompt="auto" touch-action="none" shadow-intensity="0.35" exposure="0.8" auto-rotate>${markerHtml}</model-viewer><div class="model-overlay">ARRASTE PARA ROTACIONAR <span>ROLE PARA ZOOM</span></div></div>${renderInteractivePoints(page)}</div>`;
+    return `<div class="model-focus-view"><div class="model-focus-toolbar"><button type="button" class="secondary-button" data-focus-exit>[ VOLTAR AO TERMINAL ]</button><strong>${escapeHtml(page.titulo)}</strong>${builder}</div><div class="model-frame"><model-viewer id="model-viewer" src="${escapeHtml(modelSource)}" alt="${escapeHtml(page.titulo)}" loading="eager" reveal="auto" camera-controls interaction-prompt="auto" touch-action="none" shadow-intensity="0.35" exposure="0.8" auto-rotate>${markerHtml}</model-viewer><div class="model-overlay">ARRASTE PARA ROTACIONAR <span>ROLE PARA ZOOM</span></div><div id="model-load-error" class="model-load-error hidden" role="alert"><b>MODELO 3D INDISPONÍVEL</b><span></span></div></div>${renderInteractivePoints(page)}</div>`;
   }
   function renderMap3D(page) {
     const participants = sessionManager.getParticipantes();
+    const showNames = localStorage.getItem(mapNameStorageKey) !== "false";
+    const rosterParticipants = participants.filter(person => {
+      const tokens = page.tokens || [];
+      const tokenIndex = tokens.findIndex(item => item.participanteId === person.id);
+      const token = tokens[tokenIndex];
+      return !token || (isAllowedContent(token.permitidos, token.sessao) &&
+        (!token.oculto || isSecretRevealed(page.id, token.id || `token-${token.participanteId || tokenIndex + 1}`)));
+    });
+    const roster = rosterParticipants.map(person => {
+      const maximum = Math.max(1, Number(person.pvMax) || 1);
+      const current = Math.max(0, Math.min(maximum, Number(person.pvAtual) || 0));
+      const side = person.lado === "ameaca" ? "threat" : "ally";
+      const token = (page.tokens || []).find(item => item.participanteId === person.id);
+      const flashlightControl = !session.master && person.tipoEntidade === "jogador" && person.nome === session.user
+        ? `<button type="button" class="map3d-flashlight-toggle" data-map-flashlight="${escapeHtml(person.id)}" aria-pressed="${Boolean(token?.lanterna?.ativa)}">${token?.lanterna?.ativa ? "LANTERNA: LIGADA" : "LANTERNA: APAGADA"}</button>`
+        : "";
+      return `<div class="map3d-roster-row"><button type="button" class="map3d-roster-entry ${side}" data-map-focus="${escapeHtml(person.id)}" title="Centralizar câmera em ${escapeHtml(person.nome)}"><i></i><span><b>${escapeHtml(person.nome)}</b><small>${escapeHtml(person.ativo === false ? "INATIVO" : person.lado === "ameaca" ? "AMEAÇA" : "EQUIPE")}</small></span><strong>${current}<small>/${maximum}</small></strong><em><i style="width:${100 * current / maximum}%"></i></em></button>${flashlightControl}</div>`;
+    }).join("");
     const tokenTargets = [...new Map([
       ...participants.map(person => [person.id, person.nome]),
       ...(page.tokens || []).map(token => [token.participanteId, token.nome || token.participanteId])
@@ -735,6 +865,7 @@
       <button type="button" class="secondary-button" data-add-interactive-point>+ PONTO DE CLIQUE</button>
       <button id="map3d-editor-toggle" class="secondary-button">CONSTRUTOR DE CENA</button>
       <button id="map3d-add-light" class="secondary-button">${session.mapPlacingLight ? "CANCELAR LUZ" : "+ POSICIONAR LUZ"}</button>
+      <button id="map3d-blackout" class="secondary-button" aria-pressed="${Boolean(page.blecaute)}">${page.blecaute ? "DESATIVAR BLECAUTE" : "BLECAUTE"}</button>
       <button id="map3d-export" class="secondary-button">EXPORTAR CONFIG.JS</button>` : "";
     const editor = session.master && session.dev ? `
       <section id="map3d-editor-panel" class="map3d-editor-panel hidden" aria-label="Construtor visual do mapa">
@@ -751,9 +882,11 @@
             <button type="button" data-map3d-tool="porta">PORTA</button>
             <button type="button" data-map3d-tool="janela">JANELA</button>
             <button type="button" data-map3d-tool="fumaca">FUMAÇA</button>
+            <button type="button" data-map3d-tool="prop">PROP 3D</button>
             <button type="button" data-map3d-tool="piso">SELECIONAR PISO</button>
           </div>
           <label>ORIENTAÇÃO DA PAREDE<select id="map3d-wall-axis"><option value="x">EIXO X</option><option value="z">EIXO Z</option></select></label>
+          <label>TEXTURA INICIAL<select id="map3d-wall-preset"><option value="">PERSONALIZADA</option>${(window.CRIS_ASSETS_INICIAIS?.paredes || []).map(item => `<option value="${escapeHtml(item.id)}">${escapeHtml(item.titulo)}</option>`).join("")}</select></label>
           <label>PNG DE PAREDE / PORTA<input id="map3d-wall-image" type="text" placeholder="./mapas/parede.png"></label>
           <label>FUNDO PRETO // LARGURA <input id="map3d-wall-back" type="range" min="0" max="0.8" step="0.05" value="0.15"></label>
           <button type="button" id="map3d-structure-apply" class="secondary-button">APLICAR À ESTRUTURA SELECIONADA</button>
@@ -761,7 +894,16 @@
           <p id="map3d-structure-status" class="map3d-editor-status">Clique numa célula para adicionar estrutura; selecione uma estrutura para editar.</p>
         </div>
         <div class="map3d-editor-section">
+          <b>PROPS 3D</b>
+          <label>OBJETO<select id="map3d-prop-kind">${(window.CRIS_ASSETS_INICIAIS?.props || []).map(prop => `<option value="${escapeHtml(prop.id)}">${escapeHtml(prop.titulo)}</option>`).join("")}</select></label>
+          <label class="inline-check"><input id="map3d-prop-blocks-light" type="checkbox" checked> BLOQUEIA LUZ E VISÃO</label>
+          <label class="inline-check"><input id="map3d-prop-blackout-exempt" type="checkbox"> LUZ DO PROP IGNORA BLECAUTE</label>
+          <button type="button" id="map3d-prop-remove" class="secondary-button" disabled>REMOVER PROP SELECIONADO</button>
+          <p id="map3d-prop-status" class="map3d-editor-status">Ative PROP 3D e clique no piso para posicionar.</p>
+        </div>
+        <div class="map3d-editor-section">
           <b>PINTURA DE PISO</b>
+          <label>TEXTURA INICIAL<select id="map3d-floor-preset"><option value="">PERSONALIZADA</option>${(window.CRIS_ASSETS_INICIAIS?.pisos || []).map(item => `<option value="${escapeHtml(item.id)}">${escapeHtml(item.titulo)}</option>`).join("")}</select></label>
           <label>IMAGEM DO PISO<input id="map3d-floor-image" type="text" placeholder="./mapas/piso.png"></label>
           <label>MODO<select id="map3d-floor-mode"><option value="tile">REPETIR POR CÉLULA</option><option value="mapa">IMAGEM ÚNICA NO MAPA</option></select></label>
           <div class="map3d-tool-grid"><button type="button" id="map3d-floor-apply" class="secondary-button" disabled>PINTAR CÉLULAS SELECIONADAS</button><button type="button" id="map3d-floor-set-map" class="secondary-button">APLICAR AO MAPA INTEIRO</button><button type="button" id="map3d-floor-clear" class="secondary-button">LIMPAR PINTURA LOCAL</button></div>
@@ -770,6 +912,8 @@
         <div class="map3d-editor-section">
           <b>ILUMINAÇÃO DINÂMICA</b>
           <label>PERSONAGEM / FONTE<select id="map3d-light-target">${lightTargets}</select></label>
+          <label class="inline-check"><input id="map3d-light-blackout-exempt" type="checkbox"> MANTER ACESA NO BLECAUTE</label>
+          <label class="inline-check" id="map3d-flashlight-active-wrap"><input id="map3d-flashlight-active" type="checkbox"> LANTERNA LIGADA</label>
           <label>TIPO DA FONTE<select id="map3d-light-kind"><option value="feixe">FEIXE DIRECIONAL</option><option value="ambiente">LUZ PONTUAL</option></select></label>
           <label>ALCANCE <input id="map3d-light-range" type="range" min="0.5" max="20" step="0.5" value="6"></label>
           <label>INTENSIDADE <input id="map3d-light-intensity" type="range" min="0" max="20" step="0.5" value="9"></label>
@@ -786,7 +930,7 @@
           <p class="map3d-editor-status">Clique numa fumaça pontual para removê-la enquanto o construtor está aberto.</p>
         </div>
       </section>` : "";
-    return `<div class="map3d-focus-view"><div class="map3d-toolbar"><span>${escapeHtml(page.titulo)} // ARRASTE PARA GIRAR • SCROLL PARA ZOOM</span><div>${builder}<button id="map3d-reset" class="secondary-button">CENTRALIZAR CÂMERA</button><button type="button" class="secondary-button" data-focus-exit>[ VOLTAR AO TERMINAL ]</button></div></div>${editor}<div id="map3d-view" class="map3d-view" style="height:${Math.max(360, Number(page.altura) || 520)}px"><div class="map3d-loading">INICIALIZANDO CENA 3D...</div></div><p id="map3d-distance" class="map3d-distance" aria-live="polite">CTRL + ARRASTE NO MAPA PARA MEDIR // 6 QUADRADOS = 9 M</p>${renderInteractivePoints(page)}</div>`;
+    return `<div class="map3d-focus-view"><div class="map3d-toolbar"><span class="map3d-scene-title"><small>CENA TÁTICA</small><b>${escapeHtml(page.titulo)}</b><i>ARRASTE PARA GIRAR · SCROLL PARA ZOOM</i></span><div aria-label="Ferramentas da cena"><button type="button" id="map3d-roster-toggle" class="secondary-button" aria-expanded="true">EQUIPE</button><button type="button" id="map3d-names-toggle" class="secondary-button" aria-pressed="${showNames}" title="Mostrar ou ocultar nomes dos tokens">${showNames ? "NOMES: VISÍVEIS" : "NOMES: OCULTOS"}</button>${builder}<button id="map3d-reset" class="secondary-button">CENTRALIZAR CÂMERA</button><button type="button" class="secondary-button" data-focus-exit>[ VOLTAR AO TERMINAL ]</button></div></div>${editor}<aside id="map3d-roster" class="map3d-roster" aria-label="Participantes da cena"><header><b>NA CENA</b><span>${rosterParticipants.length}</span></header><div>${roster || '<p class="map3d-roster-empty">Nenhum participante visível nesta cena.</p>'}</div><small>Selecione um agente para centralizar a câmera.</small></aside><div id="map3d-view" class="map3d-view" style="height:${Math.max(360, Number(page.altura) || 520)}px"><div class="map3d-loading">CARREGANDO CENA...</div></div><p id="map3d-distance" class="map3d-distance" aria-live="polite">CTRL + ARRASTE NO MAPA PARA MEDIR // 6 QUADRADOS = 9 M</p>${renderInteractivePoints(page)}</div>`;
   }
   function renderInteractivePoints(page) {
     const points = (page.pontosInterativos || []).map((point, index) => ({ point, index }))
@@ -910,13 +1054,21 @@
   async function setupMap3D(page) {
     liveTokenPositions.delete(page.id);
     const mount = $("#map3d-view");
+    const nameLabels = [];
+    let showNames = localStorage.getItem(mapNameStorageKey) !== "false";
     const grade = page.grade || {};
     const gridWidth = Math.max(4, Number(grade.largura) || 14);
     const gridDepth = Math.max(4, Number(grade.profundidade) || 10);
     const cell = Math.max(0.5, Number(grade.tamanho) || 1);
     const participants = sessionManager.getParticipantes();
     const configuredTokens = (page.tokens || []).filter(token => isAllowedContent(token.permitidos, token.sessao)).map(token => ({ ...token }));
-    const configuredLights = (page.iluminacoes || []).filter((light, index) => isAllowedContent(light.permitidos, light.sessao) && (!light.oculto || isSecretRevealed(page.id, light.id || `luz-${index + 1}`)));
+    const blackout = Boolean(page.blecaute);
+    const configuredLights = (page.iluminacoes || []).filter((light, index) =>
+      isAllowedContent(light.permitidos, light.sessao) &&
+      (!light.oculto || isSecretRevealed(page.id, light.id || `luz-${index + 1}`)) &&
+      (!blackout || light.excecaoBlecaute === true));
+    const configuredProps = (page.props3d || []).filter(prop =>
+      isAllowedContent(prop.permitidos, prop.sessao));
     const configuredWalls = Array.isArray(page.paredes) ? page.paredes : [];
     const configuredSmoke = Array.isArray(page.fumacas) ? page.fumacas : [];
     const assigned = new Set((page.tokens || []).map(token => token.participanteId));
@@ -966,7 +1118,7 @@
 
     function renderFallback(reason) {
       if (!mount.isConnected) return;
-      mount.innerHTML = `<div class="map3d-fallback" style="--map-columns:${gridWidth}"><div class="fallback-grid">${tokenInfo.map(token => `<button class="fallback-token" data-map-token="${escapeHtml(token.participanteId)}" style="--token-color:${escapeHtml(token.cor || "#86ad8b")};left:${Math.max(3, Math.min(97, 50 + token.x / gridWidth * 100))}%;top:${Math.max(3, Math.min(97, 50 + token.z / gridDepth * 100))}%" title="${escapeHtml(token.participant.nome)}">${escapeHtml(token.participant.nome)}</button>`).join("")}</div><div class="map3d-fallback-note">GRADE 2D // Three.js indisponível: ${escapeHtml(reason)}${canMove ? " // arraste tokens para posicionar" : ""}</div></div>`;
+      mount.innerHTML = `<div class="map3d-fallback ${showNames ? "" : "hide-token-names"}" style="--map-columns:${gridWidth}"><div class="fallback-grid">${tokenInfo.map(token => `<button class="fallback-token" data-map-token="${escapeHtml(token.participanteId)}" aria-label="${escapeHtml(token.participant.nome)}" style="--token-color:${escapeHtml(token.cor || "#86ad8b")};left:${Math.max(3, Math.min(97, 50 + token.x / gridWidth * 100))}%;top:${Math.max(3, Math.min(97, 50 + token.z / gridDepth * 100))}%"><span>${escapeHtml(token.participant.nome)}</span></button>`).join("")}</div><div class="map3d-fallback-note">GRADE 2D // Three.js indisponível: ${escapeHtml(reason)}${canMove ? " // arraste tokens para posicionar" : ""}</div></div>`;
       let activeToken = null;
       let dragStartPosition = null;
       let measureStart = null;
@@ -1048,12 +1200,27 @@
         pageId: page.id,
         updateTokenPosition(participantId, x, z) {
           updateRuntimeTokenPosition(participantId, x, z);
+          const token = tokenInfo.find(item => item.participanteId === participantId);
+          if (token) { token.x = x; token.z = z; }
           const element = $$(".fallback-token", mount).find(item => item.dataset.mapToken === participantId);
           if (element) {
             element.style.left = `${Math.max(3, Math.min(97, 50 + x / gridWidth * 100))}%`;
             element.style.top = `${Math.max(3, Math.min(97, 50 + z / gridDepth * 100))}%`;
           }
         },
+        getTokenPosition(participantId) {
+          const token = tokenInfo.find(item => item.participanteId === participantId);
+          return token ? { x: token.x, z: token.z } : null;
+        },
+        setFlashlight(participantId, active) {
+          const token = tokenInfo.find(item => item.participanteId === participantId);
+          if (token) token.lanterna = { ...(token.lanterna || {}), ativa: Boolean(active) };
+        },
+        focusToken(participantId) {
+          const element = $$(".fallback-token", mount).find(item => item.dataset.mapToken === participantId);
+          if (element) element.scrollIntoView({ block: "nearest", inline: "nearest" });
+        },
+        setNameVisibility(visible) { mount.classList.toggle("hide-token-names", !visible); },
         dispose() {
           mount.onpointerdown = null;
           mount.onpointermove = null;
@@ -1087,7 +1254,8 @@
       const renderer = new THREE.WebGLRenderer({ antialias: !mobileDevice, alpha: false, powerPreference: mobileDevice ? "low-power" : "high-performance" });
       renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, mobileDevice ? 1 : 2));
       renderer.setSize(mount.clientWidth, mount.clientHeight);
-      const hasLightBlockers = configuredWalls.some(item => item.tipo === "parede" || (item.tipo === "porta" && !item.aberta));
+      const hasLightBlockers = configuredWalls.some(item => item.tipo === "parede" || (item.tipo === "porta" && !item.aberta)) ||
+        configuredProps.some(item => item.impactaLuz !== false);
       renderer.shadowMap.enabled = !mobileDevice || hasLightBlockers;
       renderer.shadowMap.type = mobileDevice ? THREE.BasicShadowMap : THREE.PCFSoftShadowMap;
       mount.append(renderer.domElement);
@@ -1097,8 +1265,8 @@
       controls.maxPolarAngle = Math.PI * 0.48;
       controls.minDistance = 5;
       controls.maxDistance = 35;
-      scene3d.add(new THREE.HemisphereLight("#b5c5b2", "#18201b", 1.5));
-      const ambient = new THREE.AmbientLight("#829284", 0.45);
+      scene3d.add(new THREE.HemisphereLight("#b5c5b2", "#18201b", blackout ? 0.035 : 1.5));
+      const ambient = new THREE.AmbientLight("#829284", blackout ? 0.015 : 0.45);
       scene3d.add(ambient);
       const floor = new THREE.Mesh(
         new THREE.PlaneGeometry(gridWidth * cell, gridDepth * cell),
@@ -1125,8 +1293,10 @@
         });
       };
       const floorSettings = page.piso || {};
-      if (floorSettings.imagem) {
-        loadTexture(floorSettings.imagem, texture => {
+      const floorPreset = window.CRIS_ASSETS_INICIAIS?.pisos?.find(item => item.id === floorSettings.preset);
+      const floorImage = floorSettings.imagem || floorPreset?.imagem;
+      if (floorImage) {
+        loadTexture(floorImage, texture => {
           texture.wrapS = texture.wrapT = THREE.RepeatWrapping;
           texture.repeat.set(floorSettings.modo === "tile" ? gridWidth : 1, floorSettings.modo === "tile" ? gridDepth : 1);
           floor.material.map = texture;
@@ -1163,6 +1333,10 @@
       const dragPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), -0.48);
       const intersectPoint = new THREE.Vector3();
       const tokenMeshes = new Map();
+      const lanternRuntime = new Map();
+      const lightSources = [];
+      const lightBlockers = [];
+      const propHitTargets = [];
       const videoElements = [];
       const tokenImageLoader = new THREE.TextureLoader();
       const groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
@@ -1176,6 +1350,8 @@
       let paintSelecting = false;
       let selectingStructure = false;
       let selectedStructureId = null;
+      let selectedPropId = null;
+      let visibilityDirty = true;
 
       function ensureFogTexture() {
         if (fogTexture) return fogTexture;
@@ -1245,6 +1421,7 @@
           panel.castShadow = castShadow;
           panel.receiveShadow = castShadow;
           markStructure(panel);
+          if (castShadow) lightBlockers.push(panel);
           group.add(panel);
           return panel;
         };
@@ -1297,6 +1474,64 @@
         scene3d.add(group);
       }
 
+      function addSceneProp(prop, index) {
+        const kind = prop.tipo || prop.assetId || "caixas";
+        const id = prop.id || `prop-${index + 1}`;
+        const blocksLight = prop.impactaLuz !== false;
+        const group = new THREE.Group();
+        group.position.set((Number(prop.x) || 0) * cell, 0, (Number(prop.z) || 0) * cell);
+        group.rotation.y = Number(prop.rotacao) || 0;
+        group.userData.propId = id;
+        const stone = new THREE.MeshStandardMaterial({ color: "#68685c", roughness: 0.94 });
+        const wood = new THREE.MeshStandardMaterial({ color: "#654b35", roughness: 0.88 });
+        const metal = new THREE.MeshStandardMaterial({ color: "#444b47", roughness: 0.64, metalness: 0.35 });
+        const part = (geometry, material, x, y, z) => {
+          const mesh = new THREE.Mesh(geometry, material);
+          mesh.position.set(x, y, z);
+          mesh.castShadow = blocksLight;
+          mesh.receiveShadow = true;
+          mesh.userData.propId = id;
+          propHitTargets.push(mesh);
+          if (blocksLight) lightBlockers.push(mesh);
+          group.add(mesh);
+          return mesh;
+        };
+        if (kind === "altar") {
+          part(new THREE.BoxGeometry(1.7, 0.22, 0.9), stone, 0, 0.88, 0);
+          part(new THREE.BoxGeometry(0.2, 0.82, 0.2), stone, -0.62, 0.41, -0.28);
+          part(new THREE.BoxGeometry(0.2, 0.82, 0.2), stone, 0.62, 0.41, -0.28);
+          part(new THREE.BoxGeometry(0.2, 0.82, 0.2), stone, -0.62, 0.41, 0.28);
+          part(new THREE.BoxGeometry(0.2, 0.82, 0.2), stone, 0.62, 0.41, 0.28);
+        } else if (kind === "caixas") {
+          part(new THREE.BoxGeometry(0.85, 0.8, 0.8), wood, -0.35, 0.4, 0);
+          part(new THREE.BoxGeometry(0.82, 0.75, 0.82), wood, 0.38, 0.375, -0.04);
+          part(new THREE.BoxGeometry(0.78, 0.72, 0.8), wood, 0.02, 1.16, 0.02);
+        } else if (kind === "velas") {
+          const flameMaterial = new THREE.MeshBasicMaterial({ color: "#ffc46b" });
+          [-0.38, 0, 0.38].forEach((x, candleIndex) => {
+            part(new THREE.CylinderGeometry(0.08, 0.1, 0.4 + (candleIndex % 2) * 0.1, 10), stone, x, 0.22, candleIndex === 1 ? 0.18 : -0.08);
+            const flame = part(new THREE.SphereGeometry(0.055, 8, 6), flameMaterial, x, 0.48 + (candleIndex % 2) * 0.1, candleIndex === 1 ? 0.18 : -0.08);
+            flame.visible = !blackout || prop.excecaoBlecaute === true;
+          });
+          if (prop.emiteLuz !== false && (!blackout || prop.excecaoBlecaute === true)) {
+            const candleLight = new THREE.PointLight("#ffc879", 0.45, 2.2, 2);
+            candleLight.position.set(group.position.x, 0.7, group.position.z);
+            scene3d.add(candleLight);
+            lightSources.push({ kind: "point", x: Number(prop.x) || 0, z: Number(prop.z) || 0, range: 2.2, light: candleLight });
+          }
+        } else if (kind === "sarcofago") {
+          part(new THREE.BoxGeometry(1.5, 0.45, 0.75), stone, 0, 0.25, 0);
+          part(new THREE.BoxGeometry(1.35, 0.28, 0.65), stone, 0, 0.6, 0);
+          part(new THREE.BoxGeometry(0.38, 0.08, 0.16), metal, 0, 0.77, 0);
+        } else {
+          part(new THREE.BoxGeometry(0.9, 0.85, 0.8), metal, 0, 0.43, 0);
+          part(new THREE.BoxGeometry(1.05, 0.1, 0.92), metal, 0, 0.88, 0);
+          part(new THREE.BoxGeometry(0.28, 0.4, 0.22), stone, -0.62, 0.18, 0.28);
+          part(new THREE.BoxGeometry(0.38, 0.3, 0.28), stone, 0.52, 0.15, -0.3);
+        }
+        scene3d.add(group);
+      }
+
       function addFloorSelectionCell(gx, gz) {
         const key = `${gx},${gz}`;
         if (selectedFloorCells.has(key)) return;
@@ -1316,6 +1551,7 @@
       }
 
       configuredWalls.forEach(addWallStructure);
+      configuredProps.forEach(addSceneProp);
       if (fogSettings.ativa && fogSettings.tipo === "baixa") {
         const cloudCount = 28;
         const lowFogDensity = Math.max(0.1, Math.min(1.8, normalizedFogDensity / 0.025));
@@ -1342,6 +1578,8 @@
         const label = new THREE.Sprite(new THREE.SpriteMaterial({ map: texture, transparent: true, depthWrite: false }));
         label.scale.set(1.7, 0.32, 1);
         label.position.set(0, height, 0);
+        label.visible = showNames;
+        nameLabels.push(label);
         parent.add(label);
         return label;
       }
@@ -1386,36 +1624,45 @@
             console.warn(`Imagem PNG do token ${token.participant.nome} não pôde ser carregada; verifique a URL, a allowlist e o limite do proxy.`, error);
           });
         }
-        const glow = new THREE.PointLight(color, 1.35, Math.max(0, Number(token.luzRaio) || 0), 2);
+        const tokenGlowActive = !blackout || token.excecaoBlecaute === true;
+        const glowRange = Math.max(0, Number(token.luzRaio) || 0);
+        const glow = new THREE.PointLight(color, tokenGlowActive ? 1.35 : 0, glowRange, 2);
         glow.position.set(0, 0.7, 0);
         group.add(glow);
-
-        if (token.lanterna && token.lanterna.ativa) {
-          const direction = Number(token.lanterna.direcao) || 0;
-          const range = Math.max(0.5, Number(token.lanterna.alcance) || 5);
-          const angle = Math.max(0.08, Math.min(1.2, Number(token.lanterna.angulo) || 0.5));
-          const target = new THREE.Object3D();
-          target.position.set(Math.sin(direction) * range, 0.05, Math.cos(direction) * range);
-          group.add(target);
-          const configuredIntensity = Number(token.lanterna.intensidade);
-          const flashlight = new THREE.SpotLight("#ffe5a7", Number.isFinite(configuredIntensity) ? Math.max(0, configuredIntensity) : 9, range, angle, 0.55, 1.5);
-          flashlight.position.set(0, 0.65, 0);
-          flashlight.target = target;
-          flashlight.castShadow = true;
-          flashlight.shadow.mapSize.set(mobileDevice ? 256 : 512, mobileDevice ? 256 : 512);
-          group.add(flashlight);
-          const shape = new THREE.Shape();
-          shape.moveTo(0, 0);
-          for (let step = 0; step <= 16; step += 1) {
-            const theta = direction - angle + (2 * angle * step) / 16;
-            shape.lineTo(Math.sin(theta) * range, Math.cos(theta) * range);
-          }
-          shape.closePath();
-          const beam = new THREE.Mesh(new THREE.ShapeGeometry(shape), new THREE.MeshBasicMaterial({ color: "#f3d994", transparent: true, opacity: 0.075, side: THREE.DoubleSide, depthWrite: false }));
-          beam.rotation.x = -Math.PI / 2;
-          beam.position.y = 0.018;
-          group.add(beam);
+        if (blackout && token.excecaoBlecaute === true && glowRange > 0) {
+          lightSources.push({ kind: "point", token, range: glowRange, light: glow });
         }
+
+        const lanternSettings = token.lanterna || {};
+        const direction = Number(lanternSettings.direcao) || 0;
+        const range = Math.max(0.5, Number(lanternSettings.alcance) || 5);
+        const angle = Math.max(0.08, Math.min(1.2, Number(lanternSettings.angulo) || 0.5));
+        const target = new THREE.Object3D();
+        target.position.set(Math.sin(direction) * range, 0.05, Math.cos(direction) * range);
+        group.add(target);
+        const configuredIntensity = Number(lanternSettings.intensidade);
+        const baseIntensity = Number.isFinite(configuredIntensity) ? Math.max(0, configuredIntensity) : 9;
+        const lanternActive = Boolean(lanternSettings.ativa) && (!blackout || lanternSettings.excecaoBlecaute === true);
+        const flashlight = new THREE.SpotLight("#ffe5a7", lanternActive ? baseIntensity : 0, range, angle, 0.55, 1.5);
+        flashlight.position.set(0, 0.65, 0);
+        flashlight.target = target;
+        flashlight.castShadow = true;
+        flashlight.shadow.mapSize.set(mobileDevice ? 256 : 512, mobileDevice ? 256 : 512);
+        group.add(flashlight);
+        const shape = new THREE.Shape();
+        shape.moveTo(0, 0);
+        for (let step = 0; step <= 16; step += 1) {
+          const theta = direction - angle + (2 * angle * step) / 16;
+          shape.lineTo(Math.sin(theta) * range, Math.cos(theta) * range);
+        }
+        shape.closePath();
+        const beam = new THREE.Mesh(new THREE.ShapeGeometry(shape), new THREE.MeshBasicMaterial({ color: "#f3d994", transparent: true, opacity: 0.075, side: THREE.DoubleSide, depthWrite: false }));
+        beam.rotation.x = -Math.PI / 2;
+        beam.position.y = 0.018;
+        beam.visible = lanternActive;
+        group.add(beam);
+        lanternRuntime.set(token.participanteId, { light: flashlight, beam, baseIntensity, token });
+        lightSources.push({ kind: "spot", token, range, angle, direction, light: flashlight });
 
         if (token.video) {
           const video = document.createElement("video");
@@ -1462,6 +1709,7 @@
           spotlight.target = target;
           spotlight.castShadow = true;
           scene3d.add(spotlight);
+          lightSources.push({ kind: "spot", x: Number(light.x) || 0, z: Number(light.z) || 0, range, angle, direction, light: spotlight });
           const shape = new THREE.Shape();
           shape.moveTo(0, 0);
           for (let step = 0; step <= 18; step += 1) {
@@ -1481,8 +1729,50 @@
           pointLight.castShadow = hasLightBlockers;
           if (hasLightBlockers) pointLight.shadow.mapSize.set(mobileDevice ? 64 : 128, mobileDevice ? 64 : 128);
           scene3d.add(pointLight);
+          lightSources.push({ kind: "point", x: Number(light.x) || 0, z: Number(light.z) || 0, range, light: pointLight });
         }
       });
+
+      function refreshTokenVisibility() {
+        if (!visibilityDirty) return;
+        visibilityDirty = false;
+        if (!blackout) return;
+        scene3d.updateMatrixWorld(true);
+        const target = new THREE.Vector3();
+        const origin = new THREE.Vector3();
+        const directionVector = new THREE.Vector3();
+        tokenInfo.forEach(token => {
+          const group = tokenMeshes.get(token.participanteId);
+          if (!group || token.participant.tipoEntidade === "jogador") {
+            if (group) group.visible = true;
+            return;
+          }
+          target.set(group.position.x, 0.62, group.position.z);
+          const illuminated = lightSources.some(source => {
+            if (!source.light || source.light.intensity <= 0 || source.range <= 0) return false;
+            source.light.getWorldPosition(origin);
+            directionVector.subVectors(target, origin);
+            const distance = directionVector.length();
+            if (distance > source.range * cell) return false;
+            if (source.kind === "spot") {
+              const targetX = source.token ? Number(source.token.x) * cell : Number(source.x) * cell;
+              const targetZ = source.token ? Number(source.token.z) * cell : Number(source.z) * cell;
+              const dx = target.x - targetX;
+              const dz = target.z - targetZ;
+              const horizontalLength = Math.hypot(dx, dz) || 1;
+              const alignment = (dx * Math.sin(source.direction) + dz * Math.cos(source.direction)) / horizontalLength;
+              if (alignment < Math.cos(source.angle)) return false;
+            }
+            const rayDirection = directionVector.normalize();
+            raycaster.set(origin, rayDirection);
+            raycaster.far = Math.max(0, distance - 0.08);
+            const blocked = raycaster.intersectObjects(lightBlockers, false).length > 0;
+            raycaster.far = Infinity;
+            return !blocked;
+          });
+          group.visible = illuminated;
+        });
+      }
 
       let dragged = null;
       let draggedStartPosition = null;
@@ -1568,6 +1858,30 @@
         }
         renderPage(page);
       }
+      function placeProp() {
+        const point = getGridCell();
+        const kind = $("#map3d-prop-kind").value || "caixas";
+        const definition = window.CRIS_ASSETS_INICIAIS?.props?.find(item => item.id === kind);
+        page.props3d ||= [];
+        page.props3d.push({
+          id: `prop-${Date.now()}`,
+          tipo: kind,
+          x: point.x,
+          z: point.z,
+          impactaLuz: $("#map3d-prop-blocks-light").checked,
+          emiteLuz: Boolean(definition?.emiteLuz),
+          excecaoBlecaute: $("#map3d-prop-blackout-exempt").checked
+        });
+        renderPage(page);
+      }
+      function selectProp(id) {
+        selectedPropId = id;
+        const prop = page.props3d?.find(item => item.id === id);
+        $("#map3d-prop-remove").disabled = !prop;
+        $("#map3d-prop-status").textContent = prop
+          ? `${String(prop.tipo || "PROP").toUpperCase()} SELECIONADO // ${prop.impactaLuz === false ? "DECORATIVO, NÃO BLOQUEIA LUZ" : "BLOQUEIA LUZ E VISÃO"}.`
+          : "Ative PROP 3D e clique no piso para posicionar.";
+      }
       function addSmokeAtPoint() {
         const point = getGridCell();
         page.fumacas ||= [];
@@ -1622,9 +1936,10 @@
           event.preventDefault();
           return;
         }
-        if (canMove && ["parede", "porta", "janela", "fumaca"].includes(activeTool) &&
+        if (canMove && ["parede", "porta", "janela", "fumaca", "prop"].includes(activeTool) &&
             raycaster.ray.intersectPlane(groundPlane, intersectPoint)) {
           if (activeTool === "fumaca") addSmokeAtPoint();
+          else if (activeTool === "prop") placeProp();
           else placeStructure(activeTool);
           event.preventDefault();
           return;
@@ -1636,6 +1951,13 @@
             page.fumacas = (page.fumacas || []).filter(smoke => smoke.id !== smokeId);
             renderPage(page);
             showNotice("FUMAÇA REMOVIDA", "A fumaça pontual foi retirada da cena.");
+            event.preventDefault();
+            return;
+          }
+          const propHit = raycaster.intersectObjects(propHitTargets, false)[0];
+          const propId = propHit?.object.userData.propId;
+          if (propId) {
+            selectProp(propId);
             event.preventDefault();
             return;
           }
@@ -1680,6 +2002,7 @@
         if (raycaster.ray.intersectPlane(dragPlane, intersectPoint)) {
           dragged.position.x = Math.max(-gridWidth * cell / 2, Math.min(gridWidth * cell / 2, intersectPoint.x));
           dragged.position.z = Math.max(-gridDepth * cell / 2, Math.min(gridDepth * cell / 2, intersectPoint.z));
+          visibilityDirty = true;
           broadcastLiveTokenPosition(page.id, dragged.userData.participantId,
             Number((dragged.position.x / cell).toFixed(2)),
             Number((dragged.position.z / cell).toFixed(2)));
@@ -1738,10 +2061,12 @@
             activeTool = button.dataset.map3dTool;
             $$("#map3d-editor-panel [data-map3d-tool]").forEach(tool => tool.classList.toggle("active", tool === button));
             $("#map3d-structure-status").textContent = activeTool === "select"
-              ? "Selecione paredes/portas para editar; clique em fumaças para removê-las."
+              ? "Selecione paredes/portas; clique em props ou fumaças para editar/remover."
               : activeTool === "piso"
                 ? "Arraste sobre o mapa para selecionar células de piso."
-                : `Clique numa célula para adicionar ${activeTool.toUpperCase()}.`;
+                : activeTool === "prop"
+                  ? "Clique no piso para adicionar o prop selecionado."
+                  : `Clique numa célula para adicionar ${activeTool.toUpperCase()}.`;
           };
         });
         $$("[data-map3d-grid]").forEach(button => {
@@ -1795,6 +2120,30 @@
           door.aberta = !door.aberta;
           renderPage(page);
         };
+        $("#map3d-prop-remove").onclick = () => {
+          if (!selectedPropId) return;
+          page.props3d = (page.props3d || []).filter(item => item.id !== selectedPropId);
+          selectedPropId = null;
+          renderPage(page);
+        };
+        const propPreset = $("#map3d-prop-kind");
+        const propDefinition = window.CRIS_ASSETS_INICIAIS?.props?.find(item => item.id === propPreset.value);
+        $("#map3d-prop-blocks-light").checked = propDefinition?.impactaLuz !== false;
+        propPreset.onchange = () => {
+          const definition = window.CRIS_ASSETS_INICIAIS?.props?.find(item => item.id === propPreset.value);
+          $("#map3d-prop-blocks-light").checked = definition?.impactaLuz !== false;
+          $("#map3d-prop-blackout-exempt").checked = false;
+        };
+        const floorPreset = $("#map3d-floor-preset");
+        floorPreset.onchange = () => {
+          const preset = window.CRIS_ASSETS_INICIAIS?.pisos?.find(item => item.id === floorPreset.value);
+          if (preset) $("#map3d-floor-image").value = preset.imagem;
+        };
+        const wallPreset = $("#map3d-wall-preset");
+        wallPreset.onchange = () => {
+          const preset = window.CRIS_ASSETS_INICIAIS?.paredes?.find(item => item.id === wallPreset.value);
+          if (preset) $("#map3d-wall-image").value = preset.imagem;
+        };
         $("#map3d-floor-apply").onclick = () => {
           const image = $("#map3d-floor-image").value.trim();
           if (!image) {
@@ -1842,6 +2191,9 @@
           const light = lightIndex >= 0 ? page.iluminacoes[lightIndex] : null;
           const settings = isToken ? (token?.lanterna || {}) : (light || {});
           $("#map3d-light-kind").disabled = isToken;
+          $("#map3d-flashlight-active-wrap").classList.toggle("hidden", !isToken);
+          $("#map3d-flashlight-active").checked = isToken ? Boolean(settings.ativa) : false;
+          $("#map3d-light-blackout-exempt").checked = Boolean(isToken ? settings.excecaoBlecaute : light?.excecaoBlecaute);
           $("#map3d-light-kind").value = settings.tipo === "feixe" || isToken ? "feixe" : "ambiente";
           $("#map3d-light-range").value = String(numericSetting(settings.alcance, isToken ? 6 : 4));
           $("#map3d-light-intensity").value = String(numericSetting(settings.intensidade, isToken ? 9 : 1.4));
@@ -1867,11 +2219,21 @@
               token = { participanteId: targetId, x: runtimeToken ? runtimeToken.x : 0, z: runtimeToken ? runtimeToken.z : 0, cor: runtimeToken?.cor || "#79b58a" };
               page.tokens.push(token);
             }
-            token.lanterna = { ...(token.lanterna || {}), ...lightConfig, ativa: true };
+            token.lanterna = {
+              ...(token.lanterna || {}),
+              ...lightConfig,
+              ativa: $("#map3d-flashlight-active").checked,
+              excecaoBlecaute: $("#map3d-light-blackout-exempt").checked
+            };
           } else {
             const index = (page.iluminacoes || []).findIndex((item, itemIndex) => String(item.id || itemIndex) === targetId);
             if (index < 0) return;
-            page.iluminacoes[index] = { ...page.iluminacoes[index], ...lightConfig, tipo: $("#map3d-light-kind").value };
+            page.iluminacoes[index] = {
+              ...page.iluminacoes[index],
+              ...lightConfig,
+              tipo: $("#map3d-light-kind").value,
+              excecaoBlecaute: $("#map3d-light-blackout-exempt").checked
+            };
           }
           renderPage(page);
         };
@@ -1902,6 +2264,7 @@
           cloud.group.position.y = cloud.baseY + Math.sin(time + cloud.phase) * 0.035;
           cloud.group.rotation.y = Math.sin(time * 0.7 + cloud.phase) * 0.025;
         });
+        refreshTokenVisibility();
         controls.update();
         renderer.render(scene3d, camera);
       }
@@ -1915,8 +2278,38 @@
             mesh.position.x = x * cell;
             mesh.position.z = z * cell;
           }
+          visibilityDirty = true;
+        },
+        getTokenPosition(participantId) {
+          const token = tokenInfo.find(item => item.participanteId === participantId);
+          return token ? { x: token.x, z: token.z } : null;
+        },
+        setFlashlight(participantId, active) {
+          const token = tokenInfo.find(item => item.participanteId === participantId);
+          const runtime = lanternRuntime.get(participantId);
+          if (token) token.lanterna = { ...(token.lanterna || {}), ativa: Boolean(active) };
+          if (runtime) {
+            runtime.token.lanterna = { ...(runtime.token.lanterna || {}), ativa: Boolean(active) };
+            const enabled = Boolean(active) && (!blackout || runtime.token.lanterna.excecaoBlecaute === true);
+            runtime.light.intensity = enabled ? runtime.baseIntensity : 0;
+            runtime.beam.visible = enabled;
+          }
+          visibilityDirty = true;
         },
         resetCamera() { camera.position.set(0, Math.max(gridWidth, gridDepth) * 0.8, Math.max(gridWidth, gridDepth) * 0.95); controls.target.set(0, 0, 0); controls.update(); },
+        setNameVisibility(visible) {
+          showNames = Boolean(visible);
+          nameLabels.forEach(label => { label.visible = showNames; });
+        },
+        focusToken(participantId) {
+          const token = tokenInfo.find(item => item.participanteId === participantId);
+          if (!token) return;
+          const target = new THREE.Vector3(token.x * cell, 0, token.z * cell);
+          const offset = camera.position.clone().sub(controls.target);
+          controls.target.copy(target);
+          camera.position.copy(target).add(offset);
+          controls.update();
+        },
         dispose() {
           cancelAnimationFrame(animationFrame); resizeObserver.disconnect(); controls.dispose();
           videoElements.forEach(video => { video.pause(); video.removeAttribute("src"); video.load(); });
@@ -1935,14 +2328,32 @@
       console.warn("Three.js não carregou; exibindo a grade tática alternativa.", error);
       renderFallback(error.message || "biblioteca 3D indisponível");
       if (!mapRuntime || mapRuntime.pageId !== page.id) {
-        mapRuntime = { pageId: page.id, updateTokenPosition() {}, resetCamera() {}, dispose() {} };
+        mapRuntime = {
+          pageId: page.id,
+          updateTokenPosition() {},
+          resetCamera() {},
+          setNameVisibility(visible) { mount.classList.toggle("hide-token-names", !visible); },
+          dispose() {}
+        };
       }
     }
+    mapRuntime?.setNameVisibility?.(localStorage.getItem(mapNameStorageKey) !== "false");
     const editorPanel = $("#map3d-editor-panel");
     const editorToggle = $("#map3d-editor-toggle");
-    if (editorPanel && editorToggle) editorToggle.onclick = () => editorPanel.classList.toggle("hidden");
+    const rosterPanel = $("#map3d-roster");
+    const rosterToggle = $("#map3d-roster-toggle");
+    if (editorPanel && editorToggle) editorToggle.onclick = () => {
+      const opening = editorPanel.classList.contains("hidden");
+      editorPanel.classList.toggle("hidden", !opening);
+      rosterPanel?.classList.toggle("hidden", opening);
+      rosterToggle?.setAttribute("aria-expanded", String(!opening));
+    };
     const editorClose = $("#map3d-editor-close");
-    if (editorClose) editorClose.onclick = () => editorPanel.classList.add("hidden");
+    if (editorClose) editorClose.onclick = () => {
+      editorPanel.classList.add("hidden");
+      rosterPanel?.classList.remove("hidden");
+      rosterToggle?.setAttribute("aria-expanded", "true");
+    };
     const addLightButton = $("#map3d-add-light");
     if (addLightButton) addLightButton.onclick = () => {
       session.mapPlacingLight = !session.mapPlacingLight;
@@ -1984,6 +2395,54 @@
       image.title = message;
     }, { once: true }));
     $("#page-content").onclick = event => {
+      const flashlightButton = event.target.closest("[data-map-flashlight]");
+      if (flashlightButton && !session.master) {
+        const participantId = flashlightButton.dataset.mapFlashlight;
+        const participant = sessionManager.getParticipantes().find(item =>
+          item.id === participantId && item.nome === session.user && item.tipoEntidade === "jogador");
+        if (!participant) return;
+        page.tokens ||= [];
+        let token = page.tokens.find(item => item.participanteId === participantId);
+        if (!token) {
+          const position = mapRuntime?.getTokenPosition?.(participantId) || { x: 0, z: 0 };
+          token = { participanteId, x: position.x, z: position.z, cor: "#79b58a", luzRaio: 0 };
+          page.tokens.push(token);
+        }
+        const active = !token.lanterna?.ativa;
+        sendFlashlightToggle(page, token, active);
+        flashlightButton.setAttribute("aria-pressed", String(active));
+        flashlightButton.textContent = active ? "LANTERNA: LIGADA" : "LANTERNA: APAGADA";
+        return;
+      }
+      if (event.target.closest("#map3d-blackout") && session.master && session.dev) {
+        page.blecaute = !page.blecaute;
+        renderPage(page);
+        return;
+      }
+      const namesToggle = event.target.closest("#map3d-names-toggle");
+      if (namesToggle) {
+        const visible = namesToggle.getAttribute("aria-pressed") !== "true";
+        localStorage.setItem(mapNameStorageKey, String(visible));
+        namesToggle.setAttribute("aria-pressed", String(visible));
+        namesToggle.textContent = visible ? "NOMES: VISÍVEIS" : "NOMES: OCULTOS";
+        mapRuntime?.setNameVisibility?.(visible);
+        return;
+      }
+      const rosterToggle = event.target.closest("#map3d-roster-toggle");
+      if (rosterToggle) {
+        const roster = $("#map3d-roster");
+        const expanded = rosterToggle.getAttribute("aria-expanded") !== "false";
+        roster.classList.toggle("hidden", expanded);
+        rosterToggle.setAttribute("aria-expanded", String(!expanded));
+        return;
+      }
+      const mapFocus = event.target.closest("[data-map-focus]");
+      if (mapFocus) {
+        mapRuntime?.focusToken?.(mapFocus.dataset.mapFocus);
+        $$(".map3d-roster-entry", $("#map3d-roster")).forEach(entry =>
+          entry.classList.toggle("focused", entry === mapFocus));
+        return;
+      }
       if (event.target.closest("[data-focus-exit]")) {
         exitFocusedPage();
         return;
@@ -2087,10 +2546,15 @@
         if (point && canManageSecrets()) openHotspotDialog({ position: point.position.toString(), normal: point.normal.toString() }, page);
       });
       model.addEventListener("error", () => {
+        if (!model.isConnected || session.pageId !== page.id || !pages.includes(page)) return;
         const detail = config.CRIS_API_PROXY_URL
-          ? "Não foi possível carregar o modelo. Verifique se o domínio está em ALLOWED_ASSET_HOSTS e se o arquivo respeita o limite do Worker."
+          ? "Não foi possível carregar o modelo. Verifique se a campanha já foi sincronizada, se o host permite mídia e se o arquivo respeita o limite do Worker."
           : "Não foi possível carregar o modelo. Verifique a URL, a conexão e se o servidor libera acesso CORS ao arquivo GLB.";
-        showNotice("MODELO 3D INDISPONÍVEL", detail);
+        const errorPanel = $("#model-load-error");
+        if (errorPanel) {
+          $("span", errorPanel).textContent = detail;
+          errorPanel.classList.remove("hidden");
+        }
       });
     }
     if (page.tipo === "fisica_interativa") setupPhysics(page);
@@ -2338,11 +2802,17 @@
     if (message) message.textContent = text;
   }
   async function fetchPublishedCampaign() {
+    if (session.master && !campaignSync.token) {
+      throw new Error("A sessão do Mestre expirou. Autentique novamente para atualizar a campanha.");
+    }
+    const headers = { Accept: "application/json" };
+    if (session.master && campaignSync.token) headers.Authorization = `Bearer ${campaignSync.token}`;
     const response = await fetch(`${campaignSync.base}/api/campaign`, {
-      headers: { Accept: "application/json" },
+      headers,
       credentials: "omit"
     });
     if (response.status === 404) return null;
+    if (response.status === 401) campaignSync.token = "";
     if (!response.ok) {
       const result = await response.json().catch(() => ({}));
       throw new Error(result.error || `O Worker respondeu com HTTP ${response.status}.`);
@@ -2361,9 +2831,27 @@
       pages.length = 0;
       incoming.PAGINAS.forEach(page => pages.push(page));
       Object.keys(config).forEach(key => { if (key !== "PAGINAS") delete config[key]; });
-      Object.assign(config, incoming, { PAGINAS: pages, CRIS_API_PROXY_URL: campaignSync.base });
+      Object.assign(config, incoming, {
+        PAGINAS: pages,
+        HANDOUTS: Array.isArray(incoming.HANDOUTS) ? incoming.HANDOUTS : [],
+        SESSION_STATE: incoming.SESSION_STATE || config.SESSION_STATE || {},
+          CRIS_API_PROXY_URL: campaignSync.base || incoming.CRIS_API_PROXY_URL || config.CRIS_API_PROXY_URL || ""
+      });
       config.SESSOES = Array.isArray(config.SESSOES) ? config.SESSOES : [];
       config.PARTICIPANTES_SESSAO = Array.isArray(config.PARTICIPANTES_SESSAO) ? config.PARTICIPANTES_SESSAO : [];
+      if (Array.isArray(config.SESSION_STATE.revealedContent)) {
+        revealedContent.clear();
+        config.SESSION_STATE.revealedContent
+          .filter(value => typeof value === "string")
+          .forEach(value => revealedContent.add(value));
+        localStorage.setItem(revealStorageKey, JSON.stringify([...revealedContent]));
+      }
+      if (Array.isArray(config.SESSION_STATE.unlockedPages)) {
+        session.unlocked.clear();
+        config.SESSION_STATE.unlockedPages
+          .filter(value => typeof value === "string")
+          .forEach(value => session.unlocked.add(value));
+      }
       campaignSync.loaded = true;
       configuredParticipants.clear();
       config.PARTICIPANTES_SESSAO.forEach(participant => configuredParticipants.set(participant.id, participant));
@@ -2381,6 +2869,7 @@
       if (session.master && session.dev) {
         renderProtocolEditor();
         renderClueOrganizer();
+        renderHandoutPanel();
       }
       if (session.pageId && pages.some(page => page.id === session.pageId)) openPage(session.pageId);
       else if (session.user) openPage(pages.find(page => page.id === config.PAGINA_PADRAO)?.id || pages[0]?.id);
@@ -2408,7 +2897,8 @@
       headers: {
         Accept: "application/json",
         "Content-Type": "application/json",
-        Authorization: `Bearer ${campaignSync.token}`
+        Authorization: `Bearer ${campaignSync.token}`,
+        "X-Campaign-Client": campaignSync.clientId
       },
       credentials: "omit",
       body: JSON.stringify(config)
@@ -2437,6 +2927,16 @@
       setCampaignSyncMessage("SINCRONIZAÇÃO AO VIVO CONECTADA.");
       if (session.master && campaignSync.token) {
         socket.send(JSON.stringify({ type: "authenticate", token: campaignSync.token }));
+      } else {
+        const player = config.AGENTES.find(agent => agent.nome === session.user);
+        if (player) {
+          campaignSync.playerAuthenticated = false;
+          socket.send(JSON.stringify({
+            type: "authenticate-player",
+            username: session.user,
+            participantId: player.id
+          }));
+        }
       }
       try {
         const latest = await fetchPublishedCampaign();
@@ -2452,8 +2952,38 @@
         applyLiveTokenPosition(message);
         return;
       }
+      if (message.type === "token-positions") {
+        if (message.publisherId !== campaignSync.clientId) applyTokenPositionUpdates(message.updates);
+        return;
+      }
+      if (message.type === "flashlight-toggle") {
+        applyFlashlightUpdate(message);
+        return;
+      }
+      if (message.type === "handout-present") {
+        try { await showBroadcastHandout(message.handoutId); }
+        catch (error) {
+          setCampaignSyncMessage(`NÃO FOI POSSÍVEL ABRIR O HANDOUT: ${error.message}`);
+        }
+        return;
+      }
+      if (message.type === "handout-close") {
+        const handoutDialog = $("#handout-dialog");
+        if (handoutDialog.open) handoutDialog.close();
+        return;
+      }
+      if (message.type === "player-authenticated") {
+        campaignSync.playerAuthenticated = true;
+        campaignSync.pendingFlashlights.forEach(update => {
+          if (update.participantId !== message.participantId || socket.readyState !== 1) return;
+          socket.send(JSON.stringify(update));
+          campaignSync.pendingFlashlights.delete(update.participantId);
+        });
+        return;
+      }
       if (message.type === "live-authenticated") return;
       if (message.type !== "campaign-updated") return;
+      if (message.publisherId === campaignSync.clientId) return;
       try {
         applyPublishedCampaign(await fetchPublishedCampaign());
         setCampaignSyncMessage("CAMPANHA ATUALIZADA PELO MESTRE.");
@@ -2462,7 +2992,11 @@
       }
     };
     socket.onerror = () => socket.close();
-    socket.onclose = () => {
+    socket.onclose = event => {
+      campaignSync.playerAuthenticated = false;
+      if (event.code === 1008 && event.reason) {
+        setCampaignSyncMessage(`SINCRONIZAÇÃO RECUSADA: ${event.reason}`);
+      }
       if (campaignSync.socket === socket) campaignSync.socket = null;
       if (session.user) {
         clearTimeout(campaignSync.reconnectTimer);
@@ -2473,6 +3007,8 @@
   function disconnectCampaignLive() {
     clearTimeout(campaignSync.reconnectTimer);
     campaignSync.reconnectTimer = null;
+    campaignSync.playerAuthenticated = false;
+    campaignSync.pendingFlashlights.clear();
     if (campaignSync.socket) campaignSync.socket.close();
     campaignSync.socket = null;
   }
@@ -2618,6 +3154,7 @@
       const destination = pages.find(candidate => candidate.id === item.acaoAoEncostar);
       if (destination) {
         session.unlocked.add(destination.id);
+        saveInvestigationProgress();
         renderNavigation();
         showNotice("PUZZLE RESOLVIDO", `Mecanismo acionado. Abrindo pista: ${destination.titulo}.`);
         setTimeout(() => requestPage(destination.id), 450);
@@ -2694,10 +3231,15 @@
         : "";
       const sheetUrl = normalizePublicUrl(agent.fichaUrl);
       const sheetLink = sheetUrl ? `<a class="sheet-link" href="${escapeHtml(sheetUrl)}" target="_blank" rel="noopener noreferrer">ABRIR FICHA C.R.I.S. ↗</a>` : "";
-      const editor = session.master && session.dev ? `<div class="agent-editor">${fields.map(key => `<label>${key.toUpperCase()}<input type="number" min="0" max="${Number(agent[`${key}Max`]) || 999}" value="${Number(agent[key]) || 0}" data-agent="${escapeHtml(agent.id)}" data-stat="${key}"></label>`).join("")}<label class="condition-input">CONDIÇÕES<input type="text" data-conditions="${escapeHtml(agent.id)}" value="${escapeHtml((agent.condicoes || []).join(", "))}" placeholder="Separadas por vírgula"></label><label class="condition-input">ITENS (NOME xQUANTIDADE)<input type="text" data-inventory="${escapeHtml(agent.id)}" value="${escapeHtml(inventory.map(item => `${item.nome} x${item.quantidade || 1}`).join(", "))}" placeholder="Pistola x1, Kit de Medicina x1"></label><label>PESO ATUAL<input type="number" min="0" step="0.1" data-weight="${escapeHtml(agent.id)}" value="${Number(agent.pesoAtual) || 0}"></label><label class="condition-input">LINK PÚBLICO DA FICHA C.R.I.S.<input type="url" data-sheet-url="${escapeHtml(agent.id)}" value="${escapeHtml(agent.fichaUrl || "")}" placeholder="https://..."></label></div>` : "";
+      const editor = session.master && session.dev ? `<div class="agent-editor"><label class="condition-input">NOME DO AGENTE<input type="text" maxlength="60" required data-agent-name="${escapeHtml(agent.id)}" value="${escapeHtml(agent.nome)}"></label>${fields.map(key => `<label>${key.toUpperCase()}<input type="number" min="0" max="${Number(agent[`${key}Max`]) || 999}" value="${Number(agent[key]) || 0}" data-agent="${escapeHtml(agent.id)}" data-stat="${key}"></label>`).join("")}<label class="condition-input">CONDIÇÕES<input type="text" data-conditions="${escapeHtml(agent.id)}" value="${escapeHtml((agent.condicoes || []).join(", "))}" placeholder="Separadas por vírgula"></label><label class="condition-input">ITENS (NOME xQUANTIDADE)<input type="text" data-inventory="${escapeHtml(agent.id)}" value="${escapeHtml(inventory.map(item => `${item.nome} x${item.quantidade || 1}`).join(", "))}" placeholder="Pistola x1, Kit de Medicina x1"></label><label>PESO ATUAL<input type="number" min="0" step="0.1" data-weight="${escapeHtml(agent.id)}" value="${Number(agent.pesoAtual) || 0}"></label><label class="condition-input">LINK PÚBLICO DA FICHA C.R.I.S.<input type="url" data-sheet-url="${escapeHtml(agent.id)}" value="${escapeHtml(agent.fichaUrl || "")}" placeholder="https://..."></label><button type="button" class="agent-remove-button" data-remove-agent="${escapeHtml(agent.id)}">REMOVER AGENTE</button></div>` : "";
       return `<article class="agent-card" data-agent-card="${escapeHtml(agent.id)}"><div class="agent-name"><i></i>${escapeHtml(agent.nome)}</div>${sheetLink}<div class="agent-tabs"><button type="button" class="active" data-agent-view="status">STATUS</button><button type="button" data-agent-view="inventory">INVENTÁRIO</button>${importedSheet ? '<button type="button" data-agent-view="sheet">FICHA</button>' : ""}</div><div class="agent-status-view" data-agent-content="status">${stats}<div class="conditions">${conditions}</div></div><div class="agent-inventory-view hidden" data-agent-content="inventory">${inventoryView}</div>${importedSheet ? `<div class="agent-sheet-view hidden" data-agent-content="sheet">${importedSheetView}</div>` : ""}${editor}</article>`;
     }).join("");
     list.onclick = event => {
+      const removeButton = event.target.closest("[data-remove-agent]");
+      if (removeButton && session.master && session.dev) {
+        removeAgent(removeButton.dataset.removeAgent);
+        return;
+      }
       const secretControl = event.target.closest("[data-secret-page][data-secret-id]");
       if (secretControl && canManageSecrets()) {
         toggleSecret(secretControl.dataset.secretPage, secretControl.dataset.secretId);
@@ -2711,6 +3253,17 @@
     };
     list.onchange = event => {
       const target = event.target;
+      if (target.dataset.agentName) {
+        try {
+          renameAgent(target.dataset.agentName, target.value);
+          $("#agent-management-message").textContent = "NOME E IDENTIFICADOR DE ACESSO ATUALIZADOS.";
+        } catch (error) {
+          target.setCustomValidity(error.message);
+          target.reportValidity();
+          $("#agent-management-message").textContent = error.message;
+        }
+        return;
+      }
       if (target.dataset.agent && target.dataset.stat) updateAgent(target.dataset.agent, target.dataset.stat, Number(target.value));
       if (target.dataset.conditions) {
         const agent = agents.find(item => item.id === target.dataset.conditions);
@@ -2756,6 +3309,87 @@
         statusService.save(agents);
       }
     };
+  }
+  function refreshLoginUsers() {
+    const select = $("#username");
+    const currentUser = select.value;
+    select.innerHTML = `<option value="">SELECIONE SEU IDENTIFICADOR</option>${config.USUARIOS_PERMITIDOS.map(user => `<option value="${escapeHtml(user)}">${escapeHtml(user)}</option>`).join("")}`;
+    select.value = config.USUARIOS_PERMITIDOS.includes(currentUser) ? currentUser : "";
+  }
+  function renameAgent(id, inputName) {
+    const agent = agents.find(item => item.id === id);
+    const name = String(inputName || "").trim();
+    if (!agent) throw new Error("Agente não encontrado.");
+    if (!name || name.toLocaleLowerCase("pt-BR") === "mestre") throw new Error("Informe um nome válido, diferente de Mestre.");
+    if (agents.some(item => item.id !== id && item.nome.toLocaleLowerCase("pt-BR") === name.toLocaleLowerCase("pt-BR")) ||
+        config.USUARIOS_PERMITIDOS.some(user => user !== agent.nome && user.toLocaleLowerCase("pt-BR") === name.toLocaleLowerCase("pt-BR"))) {
+      throw new Error("Este nome já está sendo usado.");
+    }
+    const oldName = agent.nome;
+    agent.nome = name;
+    config.USUARIOS_PERMITIDOS = [...new Set(config.USUARIOS_PERMITIDOS.map(user => user === oldName ? name : user))];
+    const participants = sessionManager.getParticipantes();
+    const participant = participants.find(item => item.id === id);
+    if (participant) {
+      participant.nome = name;
+      sessionManager.definirParticipantes(participants);
+    }
+    config.PARTICIPANTES_SESSAO = sessionManager.getParticipantes();
+    statusService.save(agents);
+    refreshLoginUsers();
+  }
+  function addAgent(event) {
+    event.preventDefault();
+    const message = $("#agent-management-message");
+    const name = $("#agent-add-name").value.trim();
+    if (!name || name.toLocaleLowerCase("pt-BR") === "mestre") {
+      message.textContent = "Informe um nome válido, diferente de Mestre.";
+      return;
+    }
+    if (agents.some(agent => agent.nome.toLocaleLowerCase("pt-BR") === name.toLocaleLowerCase("pt-BR")) ||
+        config.USUARIOS_PERMITIDOS.some(user => user.toLocaleLowerCase("pt-BR") === name.toLocaleLowerCase("pt-BR"))) {
+      message.textContent = "Este nome já está sendo usado.";
+      return;
+    }
+    const slug = name.toLocaleLowerCase("pt-BR").normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+      .replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "novo";
+    const usedIds = new Set([...agents.map(agent => agent.id), ...sessionManager.getParticipantes().map(person => person.id)]);
+    let id = `agente-${slug}`;
+    for (let suffix = 2; usedIds.has(id); suffix += 1) id = `agente-${slug}-${suffix}`;
+    const agent = {
+      id, nome: name, fichaUrl: "", pv: 10, pvMax: 10, pe: 5, peMax: 5,
+      san: 50, sanMax: 50, condicoes: [], pesoAtual: 0, pesoMax: 10, inventario: []
+    };
+    try {
+      sessionManager.adicionar({
+        id, nome: name, tipoEntidade: "jogador", lado: "grupo", isNPC: false,
+        nex: 0, pvAtual: agent.pv, pvMax: agent.pvMax, peAtual: agent.pe, peMax: agent.peMax,
+        sanAtual: agent.san, sanMax: agent.sanMax, defesa: 10, iniciativa: 0
+      });
+      agents = [...agents, agent];
+      config.USUARIOS_PERMITIDOS = [...config.USUARIOS_PERMITIDOS, name];
+      config.PARTICIPANTES_SESSAO = sessionManager.getParticipantes();
+      statusService.save(agents);
+      refreshLoginUsers();
+      $("#agent-add-form").reset();
+      message.textContent = `AGENTE ${name.toLocaleUpperCase("pt-BR")} ADICIONADO.`;
+    } catch (error) {
+      message.textContent = `NÃO FOI POSSÍVEL ADICIONAR: ${error.message}`;
+    }
+  }
+  function removeAgent(id) {
+    const agent = agents.find(item => item.id === id);
+    if (!agent || !window.confirm(`Remover ${agent.nome}? O acesso e a participação na cena também serão removidos.`)) return;
+    agents = agents.filter(item => item.id !== id);
+    config.USUARIOS_PERMITIDOS = config.USUARIOS_PERMITIDOS.filter(user => user !== agent.nome || user === "Mestre");
+    sessionManager.definirParticipantes(sessionManager.getParticipantes().filter(item => item.id !== id));
+    config.PARTICIPANTES_SESSAO = sessionManager.getParticipantes();
+    pages.forEach(page => {
+      if (Array.isArray(page.tokens)) page.tokens = page.tokens.filter(token => token.participanteId !== id);
+    });
+    statusService.save(agents);
+    refreshLoginUsers();
+    $("#agent-management-message").textContent = `AGENTE ${agent.nome.toLocaleUpperCase("pt-BR")} REMOVIDO.`;
   }
   function updateAgent(id, stat, value) {
     const agent = agents.find(item => item.id === id);
@@ -3266,6 +3900,320 @@
   function renderProtocolEditor() {
     $("#protocol-title").value = config.PROTOCOLO_ATIVO.titulo;
     $("#protocol-text").value = config.PROTOCOLO_ATIVO.texto;
+  }
+
+  function renderHandoutPanel() {
+    const root = $("#handout-list");
+    if (!root) return;
+    const released = new Set(config.SESSION_STATE?.releasedHandouts || []);
+    root.innerHTML = (config.HANDOUTS || []).map(handout => `
+      <article class="handout-list-entry">
+        <b>${escapeHtml(handout.titulo || "HANDOUT SEM TÍTULO")}</b>
+        <small>${escapeHtml(String(handout.descricao || handout.texto || handout.midia || "SEM DESCRIÇÃO").slice(0, 120))}</small>
+        <div>
+          <button type="button" class="secondary-button" data-handout-present="${escapeHtml(handout.id)}">APRESENTAR PARA A MESA${released.has(handout.id) ? " // JÁ LIBERADO" : ""}</button>
+          <button type="button" class="handout-delete" data-handout-delete="${escapeHtml(handout.id)}">REMOVER</button>
+        </div>
+      </article>`).join("") || '<p class="handout-empty">NENHUM HANDOUT CADASTRADO.</p>';
+  }
+
+  function safeHandoutMediaSource(value) {
+    const source = String(value || "").trim();
+    if (!source) return "";
+    if (/^[a-z][a-z0-9+.-]*:/i.test(source)) {
+      const url = new URL(source);
+      if (!["http:", "https:"].includes(url.protocol)) throw new TypeError("O arquivo do handout precisa usar HTTP ou HTTPS.");
+    } else if (source.startsWith("//")) {
+      throw new TypeError("Use uma URL HTTPS completa para o arquivo do handout.");
+    }
+    return source;
+  }
+
+  function renderBroadcastHandout(handout) {
+    const dialog = $("#handout-dialog");
+    if (!dialog || !handout) return;
+    $("#handout-display-title").textContent = handout.titulo || "HANDOUT";
+    $("#handout-display-description").textContent = handout.descricao || "";
+    const mediaRoot = $("#handout-display-media");
+    const source = safeHandoutMediaSource(handout.midia);
+    if (!source) mediaRoot.innerHTML = "";
+    else {
+      const src = escapeHtml(mediaUrl(source));
+      const pathname = new URL(source, window.location.href).pathname;
+      if (/\.(?:png|jpe?g|gif|webp|svg|avif|bmp)$/i.test(pathname)) {
+        mediaRoot.innerHTML = `<img src="${src}" alt="${escapeHtml(handout.titulo || "Handout")}">`;
+      } else if (/\.(?:mp3|wav|ogg|m4a|aac|opus)$/i.test(pathname)) {
+        mediaRoot.innerHTML = `<audio controls preload="metadata" src="${src}">Seu navegador não consegue reproduzir este áudio.</audio>`;
+      } else if (/\.(?:mp4|webm|mov)$/i.test(pathname)) {
+        mediaRoot.innerHTML = `<video controls playsinline preload="metadata" src="${src}">Seu navegador não consegue reproduzir este vídeo.</video>`;
+      } else if (/\.pdf$/i.test(pathname)) {
+        mediaRoot.innerHTML = `<iframe title="${escapeHtml(handout.titulo || "Documento")}" sandbox="" src="${src}"></iframe>`;
+      } else {
+        mediaRoot.innerHTML = `<a href="${src}" target="_blank" rel="noopener noreferrer">ABRIR ARQUIVO DO HANDOUT ↗</a>`;
+      }
+    }
+    const textRoot = $("#handout-display-text");
+    textRoot.textContent = handout.texto || "";
+    textRoot.classList.toggle("code", handout.formato === "codigo");
+    handoutZoom = 1;
+    updateHandoutZoom();
+    if (!dialog.open) dialog.showModal();
+  }
+
+  function updateHandoutZoom() {
+    const image = $("#handout-display-media img");
+    if (image) image.style.transform = `scale(${handoutZoom})`;
+    $("#handout-zoom-reset").textContent = `${Math.round(handoutZoom * 100)}%`;
+  }
+
+  async function showBroadcastHandout(handoutId) {
+    if (typeof handoutId !== "string" || !handoutId) return;
+    const response = await fetch(`${campaignSync.base}/api/handout/active?id=${encodeURIComponent(handoutId)}`, {
+      headers: { Accept: "application/json" },
+      credentials: "omit"
+    });
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok || !result.handout) {
+      throw new Error(result.error || `O Worker respondeu com HTTP ${response.status}.`);
+    }
+    renderBroadcastHandout(result.handout);
+  }
+
+  async function presentHandout(handoutId) {
+    const message = $("#handout-message");
+    if (!session.master || !session.dev) throw new Error("Entre no modo DEV como Mestre para transmitir handouts.");
+    if (campaignSync.socket?.readyState !== 1) throw new Error("A sincronização ao vivo não está conectada.");
+    const handout = config.HANDOUTS.find(item => item.id === handoutId);
+    if (!handout) throw new Error("Handout não encontrado.");
+    config.SESSION_STATE = {
+      ...(config.SESSION_STATE || {}),
+      releasedHandouts: [...new Set([...(config.SESSION_STATE?.releasedHandouts || []), handoutId])]
+    };
+    clearTimeout(campaignSync.autoPublishTimer);
+    await publishCampaign();
+    campaignSync.socket.send(JSON.stringify({ type: "handout-present", handoutId }));
+    presentedHandoutId = handoutId;
+    renderHandoutPanel();
+    message.textContent = `HANDOUT "${handout.titulo}" ENVIADO PARA A MESA.`;
+  }
+
+  async function closeHandoutForAll() {
+    if (!session.master || !session.dev) throw new Error("Entre no modo DEV como Mestre para recolher handouts.");
+    if (campaignSync.socket?.readyState !== 1) throw new Error("A sincronização ao vivo não está conectada.");
+    campaignSync.socket.send(JSON.stringify({ type: "handout-close" }));
+    presentedHandoutId = null;
+    $("#handout-message").textContent = "HANDOUT FECHADO PARA TODOS OS JOGADORES CONECTADOS.";
+  }
+
+  function collectSessionTokenPositions(campaign) {
+    const positions = {};
+    campaign.PAGINAS.filter(page => page.tipo === "mapa_3d").forEach(page => {
+      const pagePositions = {};
+      try {
+        const stored = JSON.parse(localStorage.getItem(`cris-map-positions-${page.id}`) || "{}");
+        if (!stored || typeof stored !== "object" || Array.isArray(stored)) {
+          throw new TypeError(`Posições salvas inválidas para o mapa "${page.titulo}".`);
+        }
+        Object.entries(stored).forEach(([participantId, position]) => {
+          if (position && Number.isFinite(position.x) && Number.isFinite(position.z)) {
+            pagePositions[participantId] = { x: position.x, z: position.z };
+          }
+        });
+      } catch (error) {
+        throw new Error(`Não foi possível exportar posições do mapa "${page.titulo}": ${error.message}`);
+      }
+      (page.tokens || []).forEach(token => {
+        if (typeof token.participanteId !== "string") return;
+        if (!pagePositions[token.participanteId] && Number.isFinite(Number(token.x)) && Number.isFinite(Number(token.z))) {
+          pagePositions[token.participanteId] = { x: Number(token.x), z: Number(token.z) };
+        }
+        const current = pagePositions[token.participanteId];
+        if (current) { token.x = current.x; token.z = current.z; }
+      });
+      positions[page.id] = pagePositions;
+    });
+    return positions;
+  }
+
+  function exportSessionSave() {
+    if (!session.master || !session.dev) throw new Error("Entre no modo DEV como Mestre para exportar a sessão.");
+    const campaign = JSON.parse(JSON.stringify(config));
+    campaign.AGENTES = agents.map(agent => ({ ...agent }));
+    campaign.PARTICIPANTES_SESSAO = sessionManager.getParticipantes();
+    delete campaign.SENHA_MESTRE;
+    delete campaign.CRIS_PUBLIC_API_KEY;
+    const tokenPositions = collectSessionTokenPositions(campaign);
+    campaign.SESSION_STATE = {
+      ...(campaign.SESSION_STATE || {}),
+      revealedContent: [...revealedContent],
+      unlockedPages: [...session.unlocked],
+      releasedHandouts: Array.isArray(campaign.SESSION_STATE?.releasedHandouts)
+        ? [...campaign.SESSION_STATE.releasedHandouts]
+        : []
+    };
+    const save = {
+      format: "sior-session-save",
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      campaign,
+      agents: campaign.AGENTES,
+      participants: campaign.PARTICIPANTES_SESSAO,
+      tokenPositions,
+      raidPlan,
+      npcResponseHistory
+    };
+    const json = JSON.stringify(save, null, 2);
+    const bytes = new TextEncoder().encode(json).byteLength;
+    if (bytes > 4 * 1024 * 1024) throw new Error("O save excede 4 MiB. Remova mídias incorporadas grandes e use URLs.");
+    const date = new Date().toISOString().slice(0, 10);
+    const url = URL.createObjectURL(new Blob([json], { type: "application/json" }));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `sessao-ordem-${date}.json`;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    $("#session-save-message").textContent = "SAVE EXPORTADO COM AGENTES, CENA E PROGRESSO DA INVESTIGAÇÃO.";
+  }
+
+  function validateSessionSave(save) {
+    if (!save || save.format !== "sior-session-save" || save.version !== 1 ||
+        !save.campaign || !Array.isArray(save.campaign.PAGINAS) ||
+        !Array.isArray(save.campaign.AGENTES) ||
+        !Array.isArray(save.campaign.USUARIOS_PERMITIDOS) ||
+        !save.campaign.USUARIOS_PERMITIDOS.includes("Mestre")) {
+      throw new TypeError("Arquivo de save inválido ou incompatível com esta versão.");
+    }
+    if (!Array.isArray(save.agents) || !Array.isArray(save.participants) ||
+        !save.tokenPositions || typeof save.tokenPositions !== "object" || Array.isArray(save.tokenPositions)) {
+      throw new TypeError("O save não contém todos os dados de sessão necessários.");
+    }
+    if (!save.raidPlan || typeof save.raidPlan !== "object" || Array.isArray(save.raidPlan) ||
+        !Array.isArray(save.raidPlan.npcs) || !Array.isArray(save.npcResponseHistory)) {
+      throw new TypeError("O save não contém o estado tático completo.");
+    }
+    if (save.campaign.SESSION_STATE != null &&
+        (typeof save.campaign.SESSION_STATE !== "object" || Array.isArray(save.campaign.SESSION_STATE))) {
+      throw new TypeError("O estado de progresso do save é inválido.");
+    }
+    if (save.campaign.HANDOUTS != null && !Array.isArray(save.campaign.HANDOUTS)) {
+      throw new TypeError("A biblioteca de handouts do save é inválida.");
+    }
+    save.campaign.PAGINAS.forEach(page => {
+      if (!page || typeof page !== "object" || typeof page.id !== "string" ||
+          !page.id || typeof page.tipo !== "string") {
+        throw new TypeError("O save contém uma página de campanha inválida.");
+      }
+      if (page.tipo === "mapa_3d" && page.tokens != null && !Array.isArray(page.tokens)) {
+        throw new TypeError(`Os tokens do mapa "${page.titulo || page.id}" são inválidos.`);
+      }
+    });
+    (save.campaign.HANDOUTS || []).forEach(handout => {
+      if (!handout || typeof handout.id !== "string" || !handout.id || typeof handout.titulo !== "string") {
+        throw new TypeError("O save contém um handout inválido.");
+      }
+    });
+    ["revealedContent", "unlockedPages", "releasedHandouts"].forEach(key => {
+      const values = save.campaign.SESSION_STATE?.[key];
+      if (values != null && (!Array.isArray(values) || values.some(value => typeof value !== "string"))) {
+        throw new TypeError(`A lista "${key}" do save é inválida.`);
+      }
+    });
+    if (!window.CRISTactics.RAID_LEVELS[save.raidPlan.dificuldade]) {
+      throw new TypeError("A dificuldade do plano tático do save é inválida.");
+    }
+    save.agents.forEach(agent => {
+      if (!agent || typeof agent.id !== "string" || !agent.id || typeof agent.nome !== "string") {
+        throw new TypeError("O save contém um agente inválido.");
+      }
+    });
+    save.participants.forEach(participant => {
+      if (!participant || typeof participant.id !== "string" || !participant.id || typeof participant.nome !== "string") {
+        throw new TypeError("O save contém um participante inválido.");
+      }
+    });
+    save.raidPlan.npcs.forEach(npc => {
+      if (!npc || typeof npc.id !== "string" || typeof npc.nome !== "string" ||
+          !Number.isInteger(Number(npc.nex)) || Number(npc.nex) < 0 || Number(npc.nex) > 100) {
+        throw new TypeError("O save contém um integrante inválido no plano tático.");
+      }
+    });
+    if (save.npcResponseHistory.some(item => !item || typeof item.npc !== "string" ||
+        typeof item.situacao !== "string" || typeof item.resultado !== "string" || typeof item.horario !== "string")) {
+      throw new TypeError("O save contém um histórico tático inválido.");
+    }
+  }
+
+  async function importSessionSave(file) {
+    const message = $("#session-save-message");
+    if (!session.master || !session.dev) throw new Error("Entre no modo DEV como Mestre para importar uma sessão.");
+    if (!file) return;
+    if (file.size > 4 * 1024 * 1024) throw new Error("O arquivo excede o limite de 4 MiB.");
+    let save;
+    try { save = JSON.parse(await file.text()); }
+    catch (error) { throw new Error(`Não foi possível ler o JSON do save: ${error.message}`); }
+    validateSessionSave(save);
+    if (!window.confirm("Importar esta sessão substituirá os dados atuais de campanha, agentes, participantes e progresso. Continuar?")) return;
+
+    const campaign = JSON.parse(JSON.stringify(save.campaign));
+    campaign.AGENTES = JSON.parse(JSON.stringify(save.agents));
+    campaign.PARTICIPANTES_SESSAO = JSON.parse(JSON.stringify(save.participants));
+    if (config.CRIS_API_PROXY_URL) campaign.CRIS_API_PROXY_URL = config.CRIS_API_PROXY_URL;
+    else delete campaign.CRIS_API_PROXY_URL;
+    if (config.CRIS_PUBLIC_API_KEY) campaign.CRIS_PUBLIC_API_KEY = config.CRIS_PUBLIC_API_KEY;
+    campaign.HANDOUTS = Array.isArray(campaign.HANDOUTS) ? campaign.HANDOUTS : [];
+    const positionsToStore = [];
+    campaign.PAGINAS.filter(page => page.tipo === "mapa_3d").forEach(page => {
+      const savedPositions = save.tokenPositions[page.id] || {};
+      if (!savedPositions || typeof savedPositions !== "object" || Array.isArray(savedPositions)) {
+        throw new TypeError(`Posições inválidas no mapa "${page.titulo}".`);
+      }
+      if (page.tokens != null && !Array.isArray(page.tokens)) {
+        throw new TypeError(`Tokens inválidos no mapa "${page.titulo}".`);
+      }
+      page.tokens ||= [];
+      Object.entries(savedPositions).forEach(([participantId, position]) => {
+        if (!position || !Number.isFinite(position.x) || !Number.isFinite(position.z)) {
+          throw new TypeError(`Posição inválida para o participante "${participantId}".`);
+        }
+        let token = page.tokens.find(item => item.participanteId === participantId);
+        if (!token) {
+          token = { participanteId, cor: "#79b58a", luzRaio: 0 };
+          page.tokens.push(token);
+        }
+        token.x = position.x;
+        token.z = position.z;
+      });
+      positionsToStore.push([`cris-map-positions-${page.id}`, JSON.stringify(savedPositions)]);
+    });
+    campaign.SESSION_STATE = {
+      ...(campaign.SESSION_STATE || {}),
+      revealedContent: Array.isArray(campaign.SESSION_STATE?.revealedContent) ? campaign.SESSION_STATE.revealedContent : [],
+      unlockedPages: Array.isArray(campaign.SESSION_STATE?.unlockedPages) ? campaign.SESSION_STATE.unlockedPages : [],
+      releasedHandouts: Array.isArray(campaign.SESSION_STATE?.releasedHandouts) ? campaign.SESSION_STATE.releasedHandouts : []
+    };
+    applyPublishedCampaign(campaign);
+    positionsToStore.forEach(([key, value]) => localStorage.setItem(key, value));
+    localStorage.setItem(revealStorageKey, JSON.stringify(campaign.SESSION_STATE.revealedContent));
+    localStorage.setItem(storageKeys.status, JSON.stringify(Object.fromEntries(save.agents.map(agent => [agent.id, agent]))));
+    localStorage.setItem(raidStorageKey, JSON.stringify(save.raidPlan));
+    localStorage.setItem(npcHistoryStorageKey, JSON.stringify(save.npcResponseHistory));
+    raidPlan = loadRaidPlan();
+    npcResponseHistory = loadNpcResponseHistory();
+    saveInvestigationProgress();
+    renderNavigation();
+    renderTacticalPanel();
+    renderClueOrganizer();
+    renderHandoutPanel();
+    if (session.pageId) openPage(session.pageId);
+    message.textContent = "SESSÃO RESTAURADA. PUBLICANDO PARA OS JOGADORES...";
+    if (campaignSync.base && campaignSync.token) {
+      await publishCampaign();
+      message.textContent = "SESSÃO RESTAURADA E SINCRONIZADA COM OS JOGADORES.";
+    } else {
+      message.textContent = "SESSÃO RESTAURADA NESTE NAVEGADOR. CONFIGURE E AUTENTIQUE O WORKER PARA SINCRONIZAR.";
+    }
   }
 
   function renderClueOrganizer() {
@@ -3827,7 +4775,7 @@
       }
       if (username === "Mestre") {
         if (!campaignSync.base) {
-          message.textContent = "CONFIGURE CRIS_API_PROXY_URL E OS SEGREDOS DO WORKER PARA AUTENTICAR O MESTRE.";
+          message.textContent = "CONFIGURE A URL DO WORKER E OS SEGREDOS NO CLOUDFLARE PARA AUTENTICAR O MESTRE.";
           beep(180, 0.12);
           return;
         }
@@ -3874,6 +4822,7 @@
       if (session.dev) {
         renderProtocolEditor();
         renderClueOrganizer();
+        renderHandoutPanel();
       }
       if (session.pageId) openPage(session.pageId);
     };
@@ -3940,6 +4889,7 @@
       $("#participant-dialog").showModal();
     };
     $("#participant-form").onsubmit = addParticipant;
+    $("#agent-add-form").onsubmit = addAgent;
     $("#image-edit-form").onsubmit = saveImageEdit;
     $("#image-edit-dialog .close-button").onclick = () => { pendingImagePage = null; };
     $("#audio-edit-form").onsubmit = saveAudioEdit;
@@ -3979,6 +4929,73 @@
       } catch (error) {
         $("#protocol-message").textContent = `FALHA AO SALVAR: ${error.message}`;
       }
+    };
+    $("#handout-form").onsubmit = event => {
+      event.preventDefault();
+      const message = $("#handout-message");
+      try {
+        const titulo = $("#handout-title-input").value.trim();
+        if (!titulo) throw new TypeError("Informe um título para o handout.");
+        const media = safeHandoutMediaSource($("#handout-media-input").value);
+        config.HANDOUTS ||= [];
+        config.HANDOUTS.push({
+          id: window.crypto?.randomUUID?.() || `handout-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          titulo,
+          descricao: $("#handout-description-input").value.trim(),
+          texto: $("#handout-text-input").value,
+          formato: $("#handout-format-input").value === "codigo" ? "codigo" : "texto",
+          midia: media
+        });
+        event.currentTarget.reset();
+        renderHandoutPanel();
+        message.textContent = "HANDOUT CADASTRADO. A CAMPANHA SERÁ SALVA AUTOMATICAMENTE.";
+      } catch (error) {
+        message.textContent = error.message;
+      }
+    };
+    $("#handout-list").onclick = async event => {
+      const presentButton = event.target.closest("[data-handout-present]");
+      if (presentButton) {
+        try { await presentHandout(presentButton.dataset.handoutPresent); }
+        catch (error) { $("#handout-message").textContent = `FALHA AO APRESENTAR: ${error.message}`; }
+        return;
+      }
+      const deleteButton = event.target.closest("[data-handout-delete]");
+      if (!deleteButton || !window.confirm("Remover este handout cadastrado?")) return;
+      try {
+        if (presentedHandoutId === deleteButton.dataset.handoutDelete) await closeHandoutForAll();
+        config.HANDOUTS = config.HANDOUTS.filter(item => item.id !== deleteButton.dataset.handoutDelete);
+        renderHandoutPanel();
+        $("#handout-message").textContent = "HANDOUT REMOVIDO.";
+      } catch (error) {
+        $("#handout-message").textContent = `FALHA AO REMOVER: ${error.message}`;
+      }
+    };
+    $("#handout-close-all").onclick = async () => {
+      try { await closeHandoutForAll(); }
+      catch (error) { $("#handout-message").textContent = `FALHA AO FECHAR HANDOUT: ${error.message}`; }
+    };
+    $("#handout-display-close").onclick = () => $("#handout-dialog").close();
+    $("#handout-zoom-in").onclick = () => { handoutZoom = Math.min(3, handoutZoom + 0.25); updateHandoutZoom(); };
+    $("#handout-zoom-out").onclick = () => { handoutZoom = Math.max(0.5, handoutZoom - 0.25); updateHandoutZoom(); };
+    $("#handout-zoom-reset").onclick = () => { handoutZoom = 1; updateHandoutZoom(); };
+    $("#handout-dialog").onclose = () => {
+      $("#handout-display-media").querySelectorAll("audio, video").forEach(media => media.pause());
+    };
+    $("#session-save-export").onclick = () => {
+      try { exportSessionSave(); }
+      catch (error) { $("#session-save-message").textContent = `FALHA AO EXPORTAR: ${error.message}`; }
+    };
+    $("#session-save-import-open").onclick = () => {
+      $("#session-save-message").textContent = "";
+      $("#session-save-file").click();
+    };
+    $("#session-save-file").onchange = async event => {
+      const [file] = event.currentTarget.files;
+      if (!file) return;
+      try { await importSessionSave(file); }
+      catch (error) { $("#session-save-message").textContent = `FALHA AO IMPORTAR: ${error.message}`; }
+      finally { event.currentTarget.value = ""; }
     };
     $("#campaign-publish").onclick = async () => {
       try {
@@ -4117,7 +5134,26 @@
         if (session.pageId) openPage(session.pageId);
         renderAgents();
       }
-      if (session.pageId && event.key === `cris-map-positions-${session.pageId}` && pages.find(page => page.id === session.pageId)?.tipo === "mapa_3d") openPage(session.pageId);
+      if (event.key === mapNameStorageKey && session.pageId &&
+          pages.find(page => page.id === session.pageId)?.tipo === "mapa_3d") {
+        const visible = event.newValue !== "false";
+        const toggle = $("#map3d-names-toggle");
+        if (toggle) {
+          toggle.setAttribute("aria-pressed", String(visible));
+          toggle.textContent = visible ? "NOMES: VISÍVEIS" : "NOMES: OCULTOS";
+        }
+        mapRuntime?.setNameVisibility?.(visible);
+      }
+      if (session.pageId && event.key === `cris-map-positions-${session.pageId}` && pages.find(page => page.id === session.pageId)?.tipo === "mapa_3d") {
+        try {
+          const positions = JSON.parse(event.newValue || "{}");
+          applyTokenPositionUpdates(Object.entries(positions).map(([participantId, position]) => ({
+            pageId: session.pageId, participantId, x: Number(position.x), z: Number(position.z)
+          })));
+        } catch (error) {
+          console.warn("Posições sincronizadas do mapa são inválidas.", error);
+        }
+      }
     });
     setInterval(() => { $("#clock").textContent = new Date().toLocaleTimeString("pt-BR", { hour12: false }); }, 1000);
   }
@@ -4125,7 +5161,7 @@
   init();
   campaignSync.ready = true;
 })().catch(error => {
-  console.error("Falha ao iniciar o terminal C.R.I.S.", error);
+  console.error("Falha ao iniciar o S.I.O.R.", error);
   const message = document.querySelector("#login-message");
   if (message) message.textContent = `FALHA AO INICIAR: ${error.message}`;
 });
