@@ -10,7 +10,7 @@ window.CRIS_CONFIG = {
   // Com o Worker definido, fichas C.R.I.S., mídias externas e a campanha publicada usam o Worker.
   // O Mestre autentica no Worker; alterações salvas no DEV e na mesa tática são enviadas automaticamente aos jogadores conectados.
   // Sem o Worker, fichas usam a chave pública abaixo e mídias são carregadas diretamente do servidor de origem.
-  CRIS_API_PROXY_URL: "",
+  CRIS_API_PROXY_URL: "https://cris-campaign-proxy.ui-combate.workers.dev",
   // Fallback sem Worker: a chave de cliente é pública; restrinja-a ao domínio do Pages e à API do Firestore.
   // Para usar o Worker, configure FIREBASE_API_KEY como segredo do Cloudflare; não coloque segredos neste arquivo.
   CRIS_PUBLIC_API_KEY: "AIzaSyADXkE6U5j_hlSRxK3nfqyylmPXgUeGWsQ",
