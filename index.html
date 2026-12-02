@@ -51,6 +51,8 @@
         <div class="connection"><i></i> CONEXÃO ATIVA <span id="current-user"></span></div>
         <div class="top-actions">
           <button id="sound-toggle" class="icon-button" title="Ativar/desativar sons" aria-label="Ativar ou desativar sons">♪ <span>SOM</span></button>
+          <button id="rpg-chat-open" class="icon-button hidden" title="Conversar com os assistentes" aria-label="Conversar com os assistentes">☏ <span>AJUDA</span></button>
+          <button id="session-canvas-open" class="icon-button hidden" title="Abrir canvas das sessões" aria-label="Abrir canvas das sessões">▧ <span>CANVAS</span></button>
           <button id="master-mode" class="icon-button hidden" title="Ativar modo de edição">⚙ <span>DEV</span></button>
           <button id="logout" class="icon-button" title="Encerrar sessão">⏻ <span>SAIR</span></button>
         </div>
@@ -515,6 +517,85 @@
       </fieldset>
       <div class="modal-actions"><button class="primary-button" type="submit">[ SALVAR ÁUDIO ]</button></div>
       <p id="audio-edit-message" class="message" aria-live="polite"></p>
+    </form>
+  </dialog>
+
+  <dialog id="session-canvas-dialog" class="session-canvas-dialog" aria-labelledby="session-canvas-heading">
+    <form method="dialog" class="modal-close-form"><button class="close-button" aria-label="Fechar canvas">×</button></form>
+    <header class="session-canvas-header">
+      <div>
+        <div class="eyebrow">MESTRE // ORGANIZAÇÃO NARRATIVA</div>
+        <h2 id="session-canvas-heading">CANVAS DA SESSÃO</h2>
+      </div>
+      <label for="session-canvas-session">SESSÃO
+        <select id="session-canvas-session"></select>
+      </label>
+    </header>
+    <div class="session-canvas-toolbar">
+      <button id="session-canvas-add-session" type="button" class="secondary-button">+ SESSÃO</button>
+      <button id="session-canvas-add-event" type="button" class="secondary-button">+ ACONTECIMENTO</button>
+      <label class="session-canvas-page-picker" for="session-canvas-page">PISTA EXISTENTE
+        <select id="session-canvas-page"></select>
+      </label>
+      <button id="session-canvas-add-page" type="button" class="secondary-button">+ ADICIONAR PISTA</button>
+      <button id="session-canvas-connect" type="button" class="secondary-button">CRIAR RAMIFICAÇÃO</button>
+      <button id="session-canvas-edit-node" type="button" class="secondary-button" disabled>EDITAR ACONTECIMENTO</button>
+      <button id="session-canvas-open-page" type="button" class="secondary-button" disabled>ABRIR PISTA</button>
+      <button id="session-canvas-delete-node" type="button" class="secondary-button" disabled>REMOVER CARTÃO</button>
+    </div>
+    <p id="session-canvas-message" class="session-canvas-message" aria-live="polite">Arraste os cartões para organizar. As ramificações são visuais e não alteram a navegação.</p>
+    <div id="session-canvas-viewport" class="session-canvas-viewport" tabindex="0" aria-label="Canvas narrativo. Arraste os cartões para organizá-los.">
+      <div id="session-canvas-board" class="session-canvas-board">
+        <svg id="session-canvas-edges" class="session-canvas-edges" aria-hidden="true"></svg>
+        <div id="session-canvas-nodes" class="session-canvas-nodes"></div>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="session-canvas-event-dialog" class="modal" aria-labelledby="session-canvas-event-heading">
+    <form method="dialog" class="modal-close-form"><button class="close-button" aria-label="Fechar">×</button></form>
+    <div class="eyebrow">CANVAS // ACONTECIMENTO</div>
+    <h2 id="session-canvas-event-heading">ADICIONAR ACONTECIMENTO</h2>
+    <form id="session-canvas-event-form">
+      <label for="session-canvas-event-title">TÍTULO</label>
+      <input id="session-canvas-event-title" required maxlength="120" placeholder="Ex.: A equipe encontra a passagem">
+      <label for="session-canvas-event-text">DESCRIÇÃO / ANOTAÇÕES</label>
+      <textarea id="session-canvas-event-text" rows="5" maxlength="4000" placeholder="Detalhes do acontecimento ou possíveis consequências..."></textarea>
+      <div class="modal-actions"><button class="primary-button" type="submit">[ SALVAR ACONTECIMENTO ]</button></div>
+    </form>
+  </dialog>
+
+  <dialog id="rpg-assistant-dialog" class="rpg-assistant-dialog" aria-labelledby="rpg-assistant-heading">
+    <form method="dialog" class="modal-close-form"><button class="close-button" aria-label="Fechar conversa">×</button></form>
+    <header class="rpg-assistant-header">
+      <div class="eyebrow">CANAL DE APOIO // S.I.O.R.</div>
+      <h2 id="rpg-assistant-heading">CONVERSA</h2>
+    </header>
+    <div class="rpg-assistant-modes" role="group" aria-label="Escolher contato">
+      <button id="assistant-mode-samuel" type="button" class="secondary-button" aria-pressed="true">SAMUEL // TI & RPG</button>
+      <button id="assistant-mode-verissimo" type="button" class="secondary-button" aria-pressed="false">SENHOR VERÍSSIMO</button>
+    </div>
+    <section id="rpg-master-summary-panel" class="rpg-master-summary hidden">
+      <label for="rpg-master-summary">RESUMO DOS ACONTECIMENTOS // CONTEXTO DO MESTRE</label>
+      <textarea id="rpg-master-summary" rows="3" maxlength="4000" placeholder="Registre acontecimentos anteriores que o Samuel deve considerar..."></textarea>
+      <p>Esse contexto só é enviado nas mensagens do Mestre e não é compartilhado com os jogadores.</p>
+      <label for="rpg-rulebook-file">FONTES AUTORIZADAS // ARQUIVOS TXT</label>
+      <input id="rpg-rulebook-file" type="file" accept=".txt,text/plain" multiple>
+      <div class="rpg-rulebook-actions">
+        <button id="rpg-rulebook-index" type="button" class="secondary-button">INDEXAR / ATUALIZAR FONTES</button>
+      </div>
+      <label for="rpg-rulebook-sources">FONTES INDEXADAS</label>
+      <select id="rpg-rulebook-sources" aria-label="Fontes de regras indexadas"></select>
+      <button id="rpg-rulebook-remove" type="button" class="secondary-button">REMOVER FONTE SELECIONADA</button>
+      <p>Arquivos menores permanecem disponíveis juntos. Um arquivo com o mesmo nome atualiza essa fonte. O conteúdo é armazenado no Cloudflare Vectorize; quebras de página no TXT são usadas nas referências.</p>
+      <p id="rpg-rulebook-status" class="rpg-rulebook-status" aria-live="polite"></p>
+    </section>
+    <div id="rpg-chat-log" class="rpg-chat-log" aria-live="polite" aria-relevant="additions"></div>
+    <p id="rpg-chat-status" class="rpg-chat-status" aria-live="polite"></p>
+    <form id="rpg-chat-form" class="rpg-chat-form">
+      <label for="rpg-chat-input">MENSAGEM</label>
+      <textarea id="rpg-chat-input" rows="3" maxlength="1200" required placeholder="Descreva a situação da cena e pergunte quais ações pode tentar..."></textarea>
+      <button id="rpg-chat-send" type="submit" class="primary-button">[ ENVIAR ]</button>
     </form>
   </dialog>
 

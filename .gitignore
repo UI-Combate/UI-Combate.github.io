@@ -1,1 +1,4 @@
 .wrangler/
+tools/*.pdf
+tools/*_partes/
+tools/*_500chars.txt

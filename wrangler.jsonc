@@ -13,6 +13,16 @@
   "migrations": [
     { "tag": "v1", "new_sqlite_classes": ["CampaignRoom"] }
   ],
+  "ai": {
+    "binding": "AI"
+  },
+  // Provisionar uma vez: npx wrangler vectorize create ordem-rpg-v13-rules --dimensions=1024 --metric=cosine
+  "vectorize": [
+    {
+      "binding": "RULEBOOK_INDEX",
+      "index_name": "ordem-rpg-v13-rules"
+    }
+  ],
   "vars": {
     "ALLOWED_ORIGIN": "https://ui-combate.github.io",
     // Apenas hosts HTTPS listados podem fornecer mídia. Separe domínios por vírgula.

@@ -75,6 +75,26 @@
   const $ = (selector, root = document) => root.querySelector(selector);
   const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
   const pages = config.PAGINAS;
+  const isFocusedPage = page => ["mapa_3d", "modelo3d"].includes(page.tipo) || Boolean(page.origemDedicada);
+  function ensureTerminalPage() {
+    let terminalPage = pages.find(page => !isFocusedPage(page));
+    if (!terminalPage) {
+      let id = "terminal-recuperacao";
+      let suffix = 1;
+      while (pages.some(page => page.id === id)) id = `terminal-recuperacao-${suffix++}`;
+      terminalPage = {
+        id,
+        tipo: "texto",
+        titulo: "TERMINAL DE INVESTIGAÇÃO",
+        subtitulo: "NÚCLEO DE OPERAÇÕES // ACESSO AUTORIZADO",
+        conteudo: "<p>Bem-vindo ao S.I.O.R., <strong>{{usuario}}</strong>.</p><div class=\"callout\">Esta campanha não possui uma página inicial. Use o modo DEV para restaurar o conteúdo do terminal.</div>"
+      };
+      pages.unshift(terminalPage);
+    }
+    const defaultPage = pages.find(page => page.id === config.PAGINA_PADRAO);
+    if (!defaultPage || isFocusedPage(defaultPage)) config.PAGINA_PADRAO = terminalPage.id;
+  }
+  ensureTerminalPage();
   config.HANDOUTS = Array.isArray(config.HANDOUTS) ? config.HANDOUTS : [];
   config.SESSION_STATE = config.SESSION_STATE && typeof config.SESSION_STATE === "object"
     ? config.SESSION_STATE
@@ -82,6 +102,9 @@
   config.SESSOES = Array.isArray(config.SESSOES) ? config.SESSOES.map(item =>
     typeof item === "string" ? { id: `sessao-${item}`, nome: item, oculto: false } : item
   ).filter(item => item && typeof item.nome === "string") : [];
+  config.SESSION_CANVAS = config.SESSION_CANVAS && typeof config.SESSION_CANVAS === "object" && !Array.isArray(config.SESSION_CANVAS)
+    ? config.SESSION_CANVAS
+    : {};
   const revealStorageKey = "cris-revealed-content-v1";
   const raidStorageKey = "cris-raid-plan-v1";
   const npcHistoryStorageKey = "cris-npc-response-history-v1";
@@ -89,6 +112,16 @@
     initialParticipants: config.PARTICIPANTES_SESSAO || []
   });
   const session = { user: null, master: false, pageId: null, previousPageId: null, imageSide: "frente", dev: false, builder: false, mapPlacingLight: false, unlocked: new Set(), sequence: [], patternVisited: new Set() };
+  const sessionCanvasUi = { sessionId: "", connecting: false, selectedNodeId: "", drag: null, ignoreClick: false, pendingNodeId: null, message: "" };
+  let historicoSamuel = [];
+  let historicoVerissimo = [];
+  let resumoMestreSamuel = "";
+  let rulebookIndexing = false;
+  let rulebookIndexController = null;
+  let rulebookSources = [];
+  let assistenteRpgAtivo = "samuel";
+  let mensagemSamuelPendente = "";
+  let requisicaoSamuel = null;
   const audio = { enabled: localStorage.getItem(storageKeys.sound) !== "false", context: null };
   const revealedContent = loadRevealedContent();
   if (Array.isArray(config.SESSION_STATE.revealedContent)) {
@@ -394,6 +427,616 @@
       });
     });
   }
+  const sessionCanvasBoardSize = { width: 1800, height: 1100, nodeWidth: 250, nodeHeight: 140 };
+  function getSessionCanvasData(sessionId) {
+    if (!sessionId) throw new TypeError("Selecione uma sessão para abrir o canvas.");
+    let canvas = config.SESSION_CANVAS[sessionId];
+    if (canvas == null) {
+      canvas = { nodes: [], edges: [] };
+      config.SESSION_CANVAS[sessionId] = canvas;
+    }
+    if (typeof canvas !== "object" || Array.isArray(canvas)) throw new TypeError("Os dados do canvas desta sessão são inválidos.");
+    if (canvas.nodes == null) canvas.nodes = [];
+    if (canvas.edges == null) canvas.edges = [];
+    if (!Array.isArray(canvas.nodes) || !Array.isArray(canvas.edges)) {
+      throw new TypeError("Os cartões ou as ramificações do canvas são inválidos.");
+    }
+    return canvas;
+  }
+  function setSessionCanvasMessage(message) {
+    sessionCanvasUi.message = message;
+    const element = $("#session-canvas-message");
+    if (element) element.textContent = message;
+  }
+  function sessionCanvasPosition(node) {
+    const x = Number(node.x);
+    const y = Number(node.y);
+    return {
+      x: Math.max(12, Math.min(sessionCanvasBoardSize.width - sessionCanvasBoardSize.nodeWidth - 12, Number.isFinite(x) ? x : 40)),
+      y: Math.max(12, Math.min(sessionCanvasBoardSize.height - sessionCanvasBoardSize.nodeHeight - 12, Number.isFinite(y) ? y : 40))
+    };
+  }
+  function renderSessionCanvasEdges(canvas, override = null) {
+    const svg = $("#session-canvas-edges");
+    if (!svg) return;
+    const nodes = new Map(canvas.nodes.filter(node => node && typeof node.id === "string").map(node => [node.id, node]));
+    const edges = canvas.edges.filter(edge => edge && nodes.has(edge.from) && nodes.has(edge.to) && edge.from !== edge.to);
+    svg.innerHTML = `<defs><marker id="session-canvas-arrow" markerWidth="10" markerHeight="10" viewBox="0 0 10 10" refX="8" refY="5" orient="auto" markerUnits="strokeWidth"><path d="M 0 0 L 10 5 L 0 10 z"></path></marker></defs>${edges.map(edge => {
+      const source = nodes.get(edge.from);
+      const destination = nodes.get(edge.to);
+      const sourcePosition = override?.[source.id] || sessionCanvasPosition(source);
+      const destinationPosition = override?.[destination.id] || sessionCanvasPosition(destination);
+      const x1 = sourcePosition.x + sessionCanvasBoardSize.nodeWidth;
+      const y1 = sourcePosition.y + sessionCanvasBoardSize.nodeHeight / 2;
+      const x2 = destinationPosition.x;
+      const y2 = destinationPosition.y + sessionCanvasBoardSize.nodeHeight / 2;
+      const bend = Math.max(70, Math.abs(x2 - x1) * 0.45) * (x2 >= x1 ? 1 : -1);
+      const path = `M ${x1} ${y1} C ${x1 + bend} ${y1}, ${x2 - bend} ${y2}, ${x2} ${y2}`;
+      const label = typeof edge.label === "string" && edge.label
+        ? `<text x="${(x1 + x2) / 2}" y="${(y1 + y2) / 2 - 8}">${escapeHtml(edge.label)}</text>`
+        : "";
+      return `<path d="${path}" marker-end="url(#session-canvas-arrow)"></path>${label}`;
+    }).join("")}`;
+  }
+  function renderSessionCanvas() {
+    if (!session.master) {
+      if ($("#session-canvas-dialog").open) $("#session-canvas-dialog").close();
+      return;
+    }
+    syncSessionRecordsFromPages();
+    const sessionSelect = $("#session-canvas-session");
+    const sessions = config.SESSOES.filter(item => item && typeof item.id === "string" && typeof item.nome === "string");
+    sessionSelect.innerHTML = sessions.length
+      ? sessions.map(item => `<option value="${escapeHtml(item.id)}">${escapeHtml(item.nome)}</option>`).join("")
+      : '<option value="">NENHUMA SESSÃO CADASTRADA</option>';
+    if (!sessions.some(item => item.id === sessionCanvasUi.sessionId)) {
+      sessionCanvasUi.sessionId = sessions[0]?.id || "";
+      sessionCanvasUi.selectedNodeId = "";
+      sessionCanvasUi.connecting = false;
+    }
+    sessionSelect.value = sessionCanvasUi.sessionId;
+
+    const board = $("#session-canvas-board");
+    const nodeRoot = $("#session-canvas-nodes");
+    const pageSelect = $("#session-canvas-page");
+    if (!sessionCanvasUi.sessionId) {
+      pageSelect.innerHTML = '<option value="">NENHUMA SESSÃO DISPONÍVEL</option>';
+      pageSelect.disabled = true;
+      $("#session-canvas-edges").innerHTML = "";
+      nodeRoot.innerHTML = "";
+      $("#session-canvas-add-event").disabled = true;
+      $("#session-canvas-add-page").disabled = true;
+      $("#session-canvas-connect").disabled = true;
+      $("#session-canvas-edit-node").disabled = true;
+      $("#session-canvas-open-page").disabled = true;
+      $("#session-canvas-delete-node").disabled = true;
+      setSessionCanvasMessage("Crie uma sessão no modo DEV para começar a organizar os acontecimentos.");
+      return;
+    }
+
+    const sessionRecord = sessions.find(item => item.id === sessionCanvasUi.sessionId);
+    const canvas = getSessionCanvasData(sessionCanvasUi.sessionId);
+    const linkedPageIds = new Set(canvas.nodes.filter(node => node?.tipo === "pista").map(node => node.pageId));
+    const availablePages = pages.filter(page =>
+      String(page.sessao || "").trim() === sessionRecord.nome && !linkedPageIds.has(page.id)
+    );
+    pageSelect.innerHTML = availablePages.length
+      ? `<option value="">SELECIONE UMA PISTA</option>${availablePages.map(page => `<option value="${escapeHtml(page.id)}">${escapeHtml(page.titulo)} // ${escapeHtml(page.tipo)}</option>`).join("")}`
+      : '<option value="">NENHUMA PISTA NESTA SESSÃO</option>';
+    pageSelect.disabled = !availablePages.length;
+    $("#session-canvas-add-event").disabled = false;
+    $("#session-canvas-add-page").disabled = !availablePages.length;
+    $("#session-canvas-connect").disabled = canvas.nodes.length < 2;
+    $("#session-canvas-connect").textContent = sessionCanvasUi.connecting ? "[ CANCELAR RAMIFICAÇÃO ]" : "CRIAR RAMIFICAÇÃO";
+
+    nodeRoot.innerHTML = canvas.nodes.filter(node => node && typeof node.id === "string").map(node => {
+      const position = sessionCanvasPosition(node);
+      const page = node.tipo === "pista" ? pages.find(item => item.id === node.pageId) : null;
+      const title = page?.titulo || node.titulo || "PISTA REMOVIDA";
+      const details = node.tipo === "pista"
+        ? page ? `${page.tipo.toUpperCase()} // PISTA DA SESSÃO` : "PÁGINA NÃO ENCONTRADA"
+        : node.texto || "ACONTECIMENTO";
+      return `<button type="button" class="session-canvas-node ${node.tipo === "pista" ? "clue-node" : "event-node"} ${sessionCanvasUi.selectedNodeId === node.id ? "selected" : ""} ${sessionCanvasUi.connecting && sessionCanvasUi.selectedNodeId === node.id ? "connection-source" : ""}" data-canvas-node="${escapeHtml(node.id)}" style="left:${position.x}px;top:${position.y}px" aria-pressed="${sessionCanvasUi.selectedNodeId === node.id}" aria-label="${escapeHtml(`${node.tipo === "pista" ? "Pista" : "Acontecimento"}: ${title}`)}"><span>${node.tipo === "pista" ? "PISTA" : "ACONTECIMENTO"}</span><b>${escapeHtml(title)}</b><p>${escapeHtml(details)}</p></button>`;
+    }).join("");
+    renderSessionCanvasEdges(canvas);
+    const selectedNode = canvas.nodes.find(node => node.id === sessionCanvasUi.selectedNodeId);
+    const selectedPage = selectedNode?.tipo === "pista" && pages.some(page => page.id === selectedNode.pageId);
+    $("#session-canvas-edit-node").disabled = !selectedNode || selectedNode.tipo !== "acontecimento";
+    $("#session-canvas-open-page").disabled = !selectedPage;
+    $("#session-canvas-delete-node").disabled = !selectedNode;
+    if (!sessionCanvasUi.message) {
+      setSessionCanvasMessage("Arraste os cartões para organizar. As ramificações são visuais e não alteram a navegação.");
+    } else {
+      setSessionCanvasMessage(sessionCanvasUi.message);
+    }
+    bindSessionCanvasBoard();
+  }
+  function openSessionCanvas() {
+    if (!session.master) return;
+    sessionCanvasUi.message = "";
+    renderSessionCanvas();
+    const dialog = $("#session-canvas-dialog");
+    if (!dialog.open) dialog.showModal();
+  }
+  function addSessionCanvasSession() {
+    if (!session.master) return;
+    try {
+      const record = addClueSession();
+      if (!record) return;
+      sessionCanvasUi.sessionId = record.id;
+      sessionCanvasUi.selectedNodeId = "";
+      sessionCanvasUi.connecting = false;
+      sessionCanvasUi.message = "";
+      renderSessionCanvas();
+    } catch (error) {
+      showNotice("SESSÃO NÃO CRIADA", error.message);
+    }
+  }
+  function openSessionCanvasEvent(node = null) {
+    if (!session.master || !sessionCanvasUi.sessionId) return;
+    sessionCanvasUi.pendingNodeId = node?.id || null;
+    $("#session-canvas-event-form").reset();
+    $("#session-canvas-event-heading").textContent = node ? "EDITAR ACONTECIMENTO" : "ADICIONAR ACONTECIMENTO";
+    $("#session-canvas-event-title").value = node?.titulo || "";
+    $("#session-canvas-event-text").value = node?.texto || "";
+    $("#session-canvas-event-dialog").showModal();
+    $("#session-canvas-event-title").focus();
+  }
+  function saveSessionCanvasEvent(event) {
+    event.preventDefault();
+    if (!session.master || !sessionCanvasUi.sessionId) return;
+    const title = $("#session-canvas-event-title").value.trim();
+    if (!title) {
+      $("#session-canvas-event-title").setCustomValidity("Informe um título para o acontecimento.");
+      $("#session-canvas-event-title").reportValidity();
+      return;
+    }
+    $("#session-canvas-event-title").setCustomValidity("");
+    const canvas = getSessionCanvasData(sessionCanvasUi.sessionId);
+    const existing = canvas.nodes.find(node => node.id === sessionCanvasUi.pendingNodeId);
+    if (existing) {
+      existing.titulo = title;
+      existing.texto = $("#session-canvas-event-text").value.trim();
+    } else {
+      const position = { x: 40 + (canvas.nodes.length % 5) * 285, y: 40 + Math.floor(canvas.nodes.length / 5) * 210 };
+      canvas.nodes.push({
+        id: `evento-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        tipo: "acontecimento",
+        titulo: title,
+        texto: $("#session-canvas-event-text").value.trim(),
+        ...position
+      });
+    }
+    $("#session-canvas-event-dialog").close();
+    sessionCanvasUi.pendingNodeId = null;
+    setSessionCanvasMessage(`Acontecimento salvo na sessão "${config.SESSOES.find(item => item.id === sessionCanvasUi.sessionId)?.nome || ""}".`);
+    renderSessionCanvas();
+  }
+  function addSessionCanvasPage() {
+    if (!session.master || !sessionCanvasUi.sessionId) return;
+    const pageId = $("#session-canvas-page").value;
+    const page = pages.find(item => item.id === pageId);
+    if (!page) {
+      setSessionCanvasMessage("Selecione uma pista desta sessão para adicionar ao canvas.");
+      return;
+    }
+    const canvas = getSessionCanvasData(sessionCanvasUi.sessionId);
+    if (canvas.nodes.some(node => node.tipo === "pista" && node.pageId === page.id)) {
+      setSessionCanvasMessage("Esta pista já está no canvas.");
+      return;
+    }
+    canvas.nodes.push({
+      id: `pista-${page.id}`,
+      tipo: "pista",
+      pageId: page.id,
+      titulo: page.titulo,
+      x: 40 + (canvas.nodes.length % 5) * 285,
+      y: 40 + Math.floor(canvas.nodes.length / 5) * 210
+    });
+    sessionCanvasUi.selectedNodeId = `pista-${page.id}`;
+    setSessionCanvasMessage(`Pista "${page.titulo}" adicionada ao canvas.`);
+    renderSessionCanvas();
+  }
+  function toggleSessionCanvasConnection() {
+    if (!session.master || !sessionCanvasUi.sessionId) return;
+    sessionCanvasUi.connecting = !sessionCanvasUi.connecting;
+    sessionCanvasUi.selectedNodeId = "";
+    setSessionCanvasMessage(sessionCanvasUi.connecting
+      ? "Selecione o cartão de origem e depois o cartão de destino da ramificação."
+      : "Criação de ramificação cancelada.");
+    renderSessionCanvas();
+  }
+  function handleSessionCanvasBoardClick(event) {
+    if (sessionCanvasUi.ignoreClick) {
+      sessionCanvasUi.ignoreClick = false;
+      return;
+    }
+    const card = event.target.closest("[data-canvas-node]");
+    if (!card || !session.master || !sessionCanvasUi.sessionId) return;
+    const nodeId = card.dataset.canvasNode;
+    const canvas = getSessionCanvasData(sessionCanvasUi.sessionId);
+    if (sessionCanvasUi.connecting) {
+      if (!sessionCanvasUi.selectedNodeId) {
+        sessionCanvasUi.selectedNodeId = nodeId;
+        setSessionCanvasMessage("Origem selecionada. Agora selecione o destino.");
+      } else if (sessionCanvasUi.selectedNodeId === nodeId) {
+        sessionCanvasUi.selectedNodeId = "";
+        setSessionCanvasMessage("Origem desmarcada. Selecione o cartão de origem.");
+      } else {
+        const duplicate = canvas.edges.some(edge => edge.from === sessionCanvasUi.selectedNodeId && edge.to === nodeId);
+        if (!duplicate) {
+          canvas.edges.push({
+            id: `ramificacao-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            from: sessionCanvasUi.selectedNodeId,
+            to: nodeId
+          });
+          setSessionCanvasMessage("Ramificação criada. Para criar outro caminho, selecione “Criar ramificação” novamente.");
+        } else {
+          setSessionCanvasMessage("Essa ramificação já existe.");
+        }
+        sessionCanvasUi.connecting = false;
+        sessionCanvasUi.selectedNodeId = nodeId;
+      }
+    } else {
+      sessionCanvasUi.selectedNodeId = nodeId;
+      const selectedNode = canvas.nodes.find(node => node.id === nodeId);
+      setSessionCanvasMessage(selectedNode?.tipo === "pista"
+        ? "Pista selecionada. Use “Abrir pista” para consultá-la ou “Remover cartão” para tirá-la do canvas."
+        : "Acontecimento selecionado. Use “Editar acontecimento” para alterar suas anotações.");
+    }
+    renderSessionCanvas();
+  }
+  function handleSessionCanvasPointerDown(event) {
+    if (!session.master || sessionCanvasUi.connecting || event.button !== 0) return;
+    const card = event.target.closest("[data-canvas-node]");
+    if (!card) return;
+    const node = getSessionCanvasData(sessionCanvasUi.sessionId).nodes.find(item => item.id === card.dataset.canvasNode);
+    if (!node) return;
+    const position = sessionCanvasPosition(node);
+    sessionCanvasUi.drag = {
+      node,
+      element: card,
+      startX: event.clientX,
+      startY: event.clientY,
+      x: position.x,
+      y: position.y,
+      moved: false
+    };
+    $("#session-canvas-board").setPointerCapture(event.pointerId);
+    event.preventDefault();
+  }
+  function handleSessionCanvasPointerMove(event) {
+    const drag = sessionCanvasUi.drag;
+    if (!drag) return;
+    const dx = event.clientX - drag.startX;
+    const dy = event.clientY - drag.startY;
+    if (Math.abs(dx) + Math.abs(dy) > 3) drag.moved = true;
+    if (!drag.moved) return;
+    const x = Math.max(12, Math.min(sessionCanvasBoardSize.width - sessionCanvasBoardSize.nodeWidth - 12, drag.x + dx));
+    const y = Math.max(12, Math.min(sessionCanvasBoardSize.height - sessionCanvasBoardSize.nodeHeight - 12, drag.y + dy));
+    drag.element.style.left = `${x}px`;
+    drag.element.style.top = `${y}px`;
+    renderSessionCanvasEdges(getSessionCanvasData(sessionCanvasUi.sessionId), { [drag.node.id]: { x, y } });
+  }
+  function handleSessionCanvasPointerUp() {
+    const drag = sessionCanvasUi.drag;
+    if (!drag) return;
+    if (drag.moved) {
+      drag.node.x = Number.parseFloat(drag.element.style.left);
+      drag.node.y = Number.parseFloat(drag.element.style.top);
+      sessionCanvasUi.ignoreClick = true;
+      setTimeout(() => { sessionCanvasUi.ignoreClick = false; }, 0);
+    }
+    sessionCanvasUi.drag = null;
+  }
+  function bindSessionCanvasBoard() {
+    const board = $("#session-canvas-board");
+    board.onclick = handleSessionCanvasBoardClick;
+    board.onpointerdown = handleSessionCanvasPointerDown;
+    board.onpointermove = handleSessionCanvasPointerMove;
+    board.onpointerup = handleSessionCanvasPointerUp;
+    board.onpointercancel = handleSessionCanvasPointerUp;
+  }
+  function makeRulebookChunks(rawText, sourceId) {
+    const text = rawText.replace(/^\uFEFF/, "").replace(/\u0000/g, "").replace(/\r\n?/g, "\n").trim();
+    if (!text) throw new Error("O arquivo TXT está vazio ou não contém texto legível.");
+    const pages = text.split(/\f|\n--- TRECHO ---\n/g);
+    const hasPageBreaks = pages.length > 1 || pages.some(page => /^Página\s+\d+\b/i.test(page.trim()));
+    const chunks = [];
+    pages.forEach((pageText, pageIndex) => {
+      const content = pageText.trim();
+      const pageMarker = content.match(/^Página\s+(\d+)\b/i);
+      const pageNumber = pageMarker ? Number(pageMarker[1]) : pageIndex + 1;
+      let offset = 0;
+      while (offset < content.length) {
+        let end = Math.min(offset + 2200, content.length);
+        if (end < content.length) {
+          const boundary = Math.max(content.lastIndexOf("\n", end), content.lastIndexOf(". ", end), content.lastIndexOf(" ", end));
+          if (boundary > offset + 1500) end = boundary + 1;
+        }
+        const excerpt = content.slice(offset, end).trim();
+        if (excerpt) {
+          chunks.push({
+            id: `op13-${sourceId}-${chunks.length}`,
+            text: excerpt,
+            location: hasPageBreaks ? `Página ${pageNumber}` : `Trecho ${chunks.length + 1}`
+          });
+        }
+        if (end >= content.length) break;
+        offset = Math.max(end - 180, offset + 1);
+      }
+    });
+    if (!chunks.length) throw new Error("Não foi possível separar o texto em trechos para indexação.");
+    if (chunks.length > 5000) throw new Error("O TXT gerou mais de 5.000 trechos. Use uma versão menor ou mais compacta.");
+    return chunks;
+  }
+  async function getRulebookSourceId(fileName) {
+    const bytes = new TextEncoder().encode(fileName.trim().toLocaleLowerCase("pt-BR"));
+    const digest = new Uint8Array(await window.crypto.subtle.digest("SHA-256", bytes));
+    const suffix = Array.from(digest.slice(0, 12), byte => byte.toString(16).padStart(2, "0")).join("");
+    return `src-${suffix}`;
+  }
+  async function postRulebookIndexAction(body, signal) {
+    if (!campaignSync.base) throw new Error("O Worker da campanha não está configurado.");
+    if (!campaignSync.token) throw new Error("A sessão do Mestre expirou. Entre novamente.");
+    const response = await fetch(`${campaignSync.base}/api/rules/index`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+        Authorization: `Bearer ${campaignSync.token}`
+      },
+      credentials: "omit",
+      signal,
+      body: JSON.stringify(body)
+    });
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(result.error || `O Worker respondeu com HTTP ${response.status}.`);
+    return result;
+  }
+  async function refreshSamuelRulebookSources(force = false) {
+    if (!session.master || (rulebookIndexing && !force)) return;
+    const status = $("#rpg-rulebook-status");
+    try {
+      const result = await postRulebookIndexAction({ action: "list" });
+      if (!session.master) return;
+      rulebookSources = Array.isArray(result.sources) ? result.sources : [];
+      $("#rpg-rulebook-sources").innerHTML = rulebookSources.map(source =>
+        `<option value="${escapeHtml(source.id)}">${escapeHtml(source.name)} (${Number(source.count) || 0} trechos)</option>`
+      ).join("");
+      $("#rpg-rulebook-remove").disabled = !rulebookSources.length;
+      status.textContent = rulebookSources.length
+        ? `${rulebookSources.length} fonte(s) disponíveis para consulta.`
+        : "Nenhuma fonte indexada ainda.";
+    } catch (error) {
+      status.textContent = `Não foi possível carregar as fontes indexadas: ${error.message}`;
+      console.error("Falha ao carregar fontes do índice de regras.", error);
+    }
+  }
+  async function indexSamuelRulebook() {
+    if (!session.master || rulebookIndexing) return;
+    const files = Array.from($("#rpg-rulebook-file").files || []);
+    const status = $("#rpg-rulebook-status");
+    if (!files.length) {
+      status.textContent = "Selecione um ou mais arquivos TXT autorizados para indexar.";
+      return;
+    }
+    if (files.some(file => !file.name.toLowerCase().endsWith(".txt") || file.size > 6 * 1024 * 1024)) {
+      status.textContent = "Use arquivos .txt de até 6 MiB cada.";
+      return;
+    }
+    if (files.reduce((total, file) => total + file.size, 0) > 12 * 1024 * 1024) {
+      status.textContent = "O tamanho total dos arquivos selecionados deve ser de até 12 MiB.";
+      return;
+    }
+    const normalizedNames = files.map(file => file.name.trim().toLocaleLowerCase("pt-BR"));
+    if (new Set(normalizedNames).size !== normalizedNames.length) {
+      status.textContent = "Renomeie os arquivos repetidos antes de indexar.";
+      return;
+    }
+    rulebookIndexing = true;
+    rulebookIndexController = new AbortController();
+    const controller = rulebookIndexController;
+    renderRpgAssistant();
+    status.textContent = `Lendo ${files.length} arquivo(s) TXT localmente...`;
+    try {
+      const batchSize = 12;
+      let totalChunks = 0;
+      const preparedSources = [];
+      for (const file of files) {
+        const sourceId = await getRulebookSourceId(file.name);
+        const chunks = makeRulebookChunks(await file.text(), sourceId);
+        preparedSources.push({ file, sourceId, chunks });
+        totalChunks += chunks.length;
+      }
+      const replacingIds = new Set(preparedSources.map(source => source.sourceId));
+      const retainedChunks = rulebookSources
+        .filter(source => !replacingIds.has(source.id))
+        .reduce((total, source) => total + (Number(source.count) || 0), 0);
+      if (retainedChunks + totalChunks > 5000) {
+        throw new Error("O índice comporta até 5.000 trechos. Remova fontes antigas ou selecione arquivos menores.");
+      }
+      totalChunks = 0;
+      for (let fileIndex = 0; fileIndex < preparedSources.length; fileIndex += 1) {
+        const { file, sourceId, chunks } = preparedSources[fileIndex];
+        status.textContent = `Atualizando fonte ${fileIndex + 1} de ${files.length}: ${file.name} (${chunks.length} trechos)...`;
+        await postRulebookIndexAction({ action: "remove", sourceId }, controller.signal);
+        for (let offset = 0; offset < chunks.length; offset += batchSize) {
+          if (controller.signal.aborted || !session.master) throw new DOMException("Indexação cancelada.", "AbortError");
+          const batch = chunks.slice(offset, offset + batchSize);
+          await postRulebookIndexAction({
+            action: "upsert",
+            sourceId,
+            sourceName: file.name,
+            chunks: batch
+          }, controller.signal);
+          totalChunks += batch.length;
+          status.textContent = `Indexando ${file.name}: ${Math.min(offset + batch.length, chunks.length)} de ${chunks.length} trechos...`;
+        }
+      }
+      await refreshSamuelRulebookSources(true);
+      status.textContent = `${files.length} fonte(s) atualizada(s), ${totalChunks} trechos indexados. A busca pode levar alguns segundos para atualizar.`;
+      $("#rpg-rulebook-file").value = "";
+    } catch (error) {
+      status.textContent = error.name === "AbortError"
+        ? "Indexação cancelada; o índice pode estar incompleto. Reindexe o livro para restaurá-lo."
+        : `Não foi possível indexar o livro: ${error.message}`;
+      if (error.name !== "AbortError") console.error("Falha ao indexar o livro de regras autorizado.", error);
+    } finally {
+      if (rulebookIndexController === controller) {
+        rulebookIndexController = null;
+        rulebookIndexing = false;
+        if (session.user) renderRpgAssistant();
+      }
+    }
+  }
+  async function removeSamuelRulebookSource() {
+    if (!session.master || rulebookIndexing) return;
+    const sourceId = $("#rpg-rulebook-sources").value;
+    const source = rulebookSources.find(item => item.id === sourceId);
+    if (!source) return;
+    if (!window.confirm(`Remover a fonte "${source.name}" do índice de regras?`)) return;
+    rulebookIndexing = true;
+    rulebookIndexController = new AbortController();
+    const controller = rulebookIndexController;
+    const status = $("#rpg-rulebook-status");
+    renderRpgAssistant();
+    status.textContent = `Removendo "${source.name}" do índice...`;
+    try {
+      const result = await postRulebookIndexAction({ action: "remove", sourceId }, controller.signal);
+      rulebookSources = rulebookSources.filter(item => item.id !== sourceId);
+      $("#rpg-rulebook-sources").innerHTML = rulebookSources.map(item =>
+        `<option value="${escapeHtml(item.id)}">${escapeHtml(item.name)} (${Number(item.count) || 0} trechos)</option>`
+      ).join("");
+      status.textContent = `Solicitada a remoção de ${result.deleted || 0} trechos de "${source.name}". Pode levar alguns segundos para atualizar.`;
+    } catch (error) {
+      status.textContent = `Não foi possível remover o índice: ${error.message}`;
+      console.error("Falha ao remover o índice do livro de regras.", error);
+    } finally {
+      if (rulebookIndexController === controller) {
+        rulebookIndexController = null;
+        rulebookIndexing = false;
+        if (session.user) renderRpgAssistant();
+      }
+    }
+  }
+  function renderRpgAssistant() {
+    const history = assistenteRpgAtivo === "samuel" ? historicoSamuel : historicoVerissimo;
+    const name = assistenteRpgAtivo === "samuel" ? "SAMUEL" : "SENHOR VERÍSSIMO";
+    const introduction = assistenteRpgAtivo === "samuel"
+      ? '<div class="rpg-chat-intro">Fala, sou o Samuel, da TI. Me conta o que tá rolando na cena que eu te ajudo a pensar em umas possibilidades.</div>'
+      : "";
+    const messages = history.map(item =>
+      `<div class="rpg-chat-message ${item.role === "user" ? "from-user" : "from-assistant"}"><b>${item.role === "user" ? "VOCÊ" : name}</b><p>${escapeHtml(item.content)}</p></div>`
+    ).join("");
+    const pending = assistenteRpgAtivo === "samuel" && mensagemSamuelPendente
+      ? `<div class="rpg-chat-message from-user"><b>VOCÊ</b><p>${escapeHtml(mensagemSamuelPendente)}</p></div>`
+      : "";
+    $("#rpg-chat-log").innerHTML = `${introduction}${messages}${pending}`;
+    $("#rpg-chat-log").scrollTop = $("#rpg-chat-log").scrollHeight;
+    $("#rpg-master-summary-panel").classList.toggle("hidden", !session.master || assistenteRpgAtivo !== "samuel");
+    $("#rpg-master-summary").disabled = !session.master;
+    $("#rpg-rulebook-file").disabled = !session.master || rulebookIndexing;
+    $("#rpg-rulebook-index").disabled = !session.master || rulebookIndexing;
+    $("#rpg-rulebook-sources").disabled = !session.master || rulebookIndexing || !rulebookSources.length;
+    $("#rpg-rulebook-remove").disabled = !session.master || rulebookIndexing || !rulebookSources.length;
+    if ($("#rpg-master-summary").value !== resumoMestreSamuel) {
+      $("#rpg-master-summary").value = resumoMestreSamuel;
+    }
+    $("#assistant-mode-samuel").setAttribute("aria-pressed", String(assistenteRpgAtivo === "samuel"));
+    $("#assistant-mode-verissimo").setAttribute("aria-pressed", String(assistenteRpgAtivo === "verissimo"));
+    $("#rpg-chat-input").placeholder = assistenteRpgAtivo === "samuel"
+      ? "Descreva a situação da cena e pergunte quais ações pode tentar..."
+      : "Digite sua solicitação...";
+    $("#rpg-chat-input").disabled = Boolean(requisicaoSamuel) || rulebookIndexing;
+    $("#rpg-chat-send").disabled = Boolean(requisicaoSamuel) || rulebookIndexing;
+  }
+  function selectRpgAssistant(name) {
+    if (!session.user) return;
+    assistenteRpgAtivo = name;
+    if (name === "verissimo" && !historicoVerissimo.length) {
+      historicoVerissimo.push({ role: "assistant", content: "Você não tem permissão para isso." });
+    }
+    $("#rpg-chat-status").textContent = "";
+    renderRpgAssistant();
+  }
+  function openRpgAssistant() {
+    if (!session.user) return;
+    renderRpgAssistant();
+    const dialog = $("#rpg-assistant-dialog");
+    if (!dialog.open) dialog.showModal();
+    if (session.master) refreshSamuelRulebookSources();
+    $("#rpg-chat-input").focus();
+  }
+  async function sendRpgAssistantMessage(event) {
+    event.preventDefault();
+    if (!session.user || requisicaoSamuel) return;
+    const input = $("#rpg-chat-input");
+    const message = input.value.trim();
+    if (!message) return;
+    if (assistenteRpgAtivo === "verissimo") {
+      historicoVerissimo.push(
+        { role: "user", content: message },
+        { role: "assistant", content: "Você não tem permissão para isso." }
+      );
+      if (historicoVerissimo.length > 20) historicoVerissimo.splice(0, historicoVerissimo.length - 20);
+      input.value = "";
+      $("#rpg-chat-status").textContent = "";
+      renderRpgAssistant();
+      input.focus();
+      return;
+    }
+
+    if (!campaignSync.base) {
+      $("#rpg-chat-status").textContent = "Configure o Worker para usar o assistente de RPG.";
+      return;
+    }
+    mensagemSamuelPendente = message;
+    $("#rpg-chat-status").textContent = "Samuel está pensando numa resposta...";
+    renderRpgAssistant();
+    const controller = new AbortController();
+    requisicaoSamuel = controller;
+    renderRpgAssistant();
+    try {
+      const headers = { "Content-Type": "application/json", Accept: "application/json" };
+      if (session.master && campaignSync.token) headers.Authorization = `Bearer ${campaignSync.token}`;
+      const response = await fetch(`${campaignSync.base}/api/samuel-chat`, {
+        method: "POST",
+        headers,
+        credentials: "omit",
+        signal: controller.signal,
+        body: JSON.stringify({
+          message,
+          history: historicoSamuel.slice(-8),
+          ...(session.master && resumoMestreSamuel.trim() ? { summary: resumoMestreSamuel.trim() } : {})
+        })
+      });
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(result.error || `O Worker respondeu com HTTP ${response.status}.`);
+      if (typeof result.reply !== "string" || !result.reply.trim()) {
+        throw new Error("O Worker retornou uma resposta inválida.");
+      }
+      if (!session.user || requisicaoSamuel !== controller) return;
+      historicoSamuel.push(
+        { role: "user", content: message },
+        { role: "assistant", content: result.reply.trim() }
+      );
+      if (historicoSamuel.length > 20) historicoSamuel.splice(0, historicoSamuel.length - 20);
+      input.value = "";
+      mensagemSamuelPendente = "";
+      $("#rpg-chat-status").textContent = "";
+    } catch (error) {
+      if (controller.signal.aborted || !session.user) return;
+      mensagemSamuelPendente = "";
+      $("#rpg-chat-status").textContent = `Não foi possível conversar com Samuel: ${error.message}`;
+    } finally {
+      if (requisicaoSamuel === controller) {
+        requisicaoSamuel = null;
+        renderRpgAssistant();
+        input.focus();
+      }
+    }
+  }
   function isSessionHidden(name) {
     return Boolean(config.SESSOES.find(item => item.nome === String(name || "").trim())?.oculto);
   }
@@ -696,6 +1339,9 @@
     const visualHotspots = ["mapa_interativo", "imagem_clicavel", "modelo3d"].includes(page.tipo);
     const builderTools = session.master && session.dev && !focusedPage
       ? `<div class="builder-toolbar">${visualHotspots ? `<button id="builder-toggle" class="secondary-button">${session.builder ? "[ SAIR DO CONSTRUTOR ]" : "[+ ADICIONAR PONTO INTERATIVO]"}</button><span>Modo construtor: clique na imagem ou no modelo para posicionar.</span>` : '<button type="button" class="secondary-button" data-add-interactive-point>[+ ADICIONAR PONTO DE CLIQUE]</button>'}${["mapa_interativo", "imagem_clicavel"].includes(page.tipo) ? '<button id="image-sides-edit" class="secondary-button">[ EDITAR FRENTE / VERSO ]</button>' : ""}${["texto", "relatorio"].includes(page.tipo) ? '<button id="audio-manager" class="secondary-button">[+ ADICIONAR / EDITAR ÁUDIO]</button>' : ""}<button id="export-config" class="secondary-button">[ EXPORTAR CONFIG.JS ]</button></div>` : "";
+    const terminalTools = session.master && session.dev && page.id === config.PAGINA_PADRAO && !focusedPage
+      ? '<div class="builder-toolbar terminal-dev-actions" aria-label="Gerenciar pistas e sessões"><span>GERENCIAR TERMINAL:</span><button type="button" class="secondary-button" data-clue-add>[+ ADICIONAR PISTA]</button><button type="button" class="secondary-button" data-session-add>[+ ADICIONAR SESSÃO]</button></div>'
+      : "";
     const header = `<div class="page-heading"><div class="eyebrow">${escapeHtml(page.subtitulo || `ARQUIVO // ${page.tipo.toUpperCase()}`)}${sessionBadge(page.sessao)}</div><h1>${escapeHtml(page.titulo)}</h1><div class="heading-rule"></div></div>`;
     let body = "";
     if (page.tipo === "texto" || page.tipo === "relatorio") {
@@ -715,7 +1361,7 @@
       content.innerHTML = body;
     } else {
       const exit = page.origemDedicada ? '<button type="button" class="focus-exit" data-focus-exit>[ VOLTAR AO TERMINAL ]</button>' : "";
-      content.innerHTML = `${exit}${header}${builderTools}${renderConfiguredSecrets(page)}${body}${renderInteractivePoints(page)}`;
+      content.innerHTML = `${exit}${header}${terminalTools}${builderTools}${renderConfiguredSecrets(page)}${body}${renderInteractivePoints(page)}`;
     }
     bindPageInteractions(page);
   }
@@ -2395,6 +3041,10 @@
       image.title = message;
     }, { once: true }));
     $("#page-content").onclick = event => {
+      if (event.target.closest("[data-session-add], [data-clue-add]")) {
+        if (session.master && session.dev) handleClueOrganizerClick(event);
+        return;
+      }
       const flashlightButton = event.target.closest("[data-map-flashlight]");
       if (flashlightButton && !session.master) {
         const participantId = flashlightButton.dataset.mapFlashlight;
@@ -2837,6 +3487,10 @@
         SESSION_STATE: incoming.SESSION_STATE || config.SESSION_STATE || {},
           CRIS_API_PROXY_URL: campaignSync.base || incoming.CRIS_API_PROXY_URL || config.CRIS_API_PROXY_URL || ""
       });
+      ensureTerminalPage();
+      config.SESSION_CANVAS = config.SESSION_CANVAS && typeof config.SESSION_CANVAS === "object" && !Array.isArray(config.SESSION_CANVAS)
+        ? config.SESSION_CANVAS
+        : {};
       config.SESSOES = Array.isArray(config.SESSOES) ? config.SESSOES : [];
       config.PARTICIPANTES_SESSAO = Array.isArray(config.PARTICIPANTES_SESSAO) ? config.PARTICIPANTES_SESSAO : [];
       if (Array.isArray(config.SESSION_STATE.revealedContent)) {
@@ -2871,6 +3525,7 @@
         renderClueOrganizer();
         renderHandoutPanel();
       }
+      if (session.master && $("#session-canvas-dialog").open) renderSessionCanvas();
       if (session.pageId && pages.some(page => page.id === session.pageId)) openPage(session.pageId);
       else if (session.user) openPage(pages.find(page => page.id === config.PAGINA_PADRAO)?.id || pages[0]?.id);
       if (session.user && session.user !== "Mestre" && !config.USUARIOS_PERMITIDOS.includes(session.user)) {
@@ -4317,6 +4972,7 @@
     for (let index = pages.length - 1; index >= 0; index -= 1) {
       if (removedIds.has(pages[index].id)) pages.splice(index, 1);
     }
+    ensureTerminalPage();
     const fallback = pages.find(candidate => candidate.id === config.PAGINA_PADRAO) || pages[0];
     if (removedIds.has(config.PAGINA_PADRAO)) config.PAGINA_PADRAO = fallback?.id || "";
     $("#clue-delete-dialog").close();
@@ -4346,9 +5002,10 @@
     if (config.SESSOES.some(item => item.nome.toLocaleLowerCase("pt-BR") === normalized.toLocaleLowerCase("pt-BR"))) {
       throw new TypeError("Já existe uma sessão com esse nome.");
     }
-    ensureSessionRecord(normalized);
+    const record = ensureSessionRecord(normalized);
     renderClueOrganizer();
     renderNavigation();
+    return record;
   }
 
   function openClueEditor(page = null) {
@@ -4553,6 +5210,7 @@
   }
 
   function handleClueOrganizerClick(event) {
+    if (!session.master || !session.dev) return;
     const addSessionButton = event.target.closest("[data-session-add]");
     if (addSessionButton) {
       try { addClueSession(); }
@@ -4804,7 +5462,9 @@
       $("#terminal").classList.remove("hidden");
       $("#current-user").textContent = `// ${username.toUpperCase()}`;
       $("#status-user").textContent = `OPERADOR: ${username.toUpperCase()}`;
+      $("#rpg-chat-open").classList.toggle("hidden", !session.user);
       $("#master-mode").classList.toggle("hidden", !session.master);
+      $("#session-canvas-open").classList.toggle("hidden", !session.master);
       renderAgents();
       renderTacticalPanel();
       renderNavigation();
@@ -4830,6 +5490,25 @@
       session.user = null; session.master = false; session.dev = false;
       session.builder = false;
       pendingCrisProfile = null;
+      requisicaoSamuel?.abort();
+      requisicaoSamuel = null;
+      rulebookIndexController?.abort();
+      rulebookIndexController = null;
+      rulebookIndexing = false;
+      historicoSamuel = [];
+      historicoVerissimo = [];
+      resumoMestreSamuel = "";
+      $("#rpg-master-summary").value = "";
+      rulebookSources = [];
+      $("#rpg-rulebook-file").value = "";
+      $("#rpg-rulebook-sources").innerHTML = "";
+      assistenteRpgAtivo = "samuel";
+      mensagemSamuelPendente = "";
+      $("#rpg-assistant-dialog").close();
+      $("#rpg-chat-open").classList.add("hidden");
+      $("#session-canvas-dialog").close();
+      $("#session-canvas-event-dialog").close();
+      $("#session-canvas-open").classList.add("hidden");
       document.body.classList.remove("dedicated-focus", "tactical-focus", "model-focus");
       $("#cris-public-import").classList.add("hidden");
       $("#session-panel").classList.add("hidden");
@@ -4843,6 +5522,62 @@
       disconnectCampaignLive();
     };
     $("#home-link").onclick = event => { event.preventDefault(); openPage(config.PAGINA_PADRAO); };
+    $("#rpg-chat-open").onclick = openRpgAssistant;
+    $("#assistant-mode-samuel").onclick = () => selectRpgAssistant("samuel");
+    $("#assistant-mode-verissimo").onclick = () => selectRpgAssistant("verissimo");
+    $("#rpg-chat-form").onsubmit = sendRpgAssistantMessage;
+    $("#rpg-rulebook-index").onclick = indexSamuelRulebook;
+    $("#rpg-rulebook-remove").onclick = removeSamuelRulebookSource;
+    $("#rpg-master-summary").addEventListener("input", event => {
+      if (!session.master) return;
+      resumoMestreSamuel = event.target.value.slice(0, 4000);
+    });
+    $("#session-canvas-open").onclick = openSessionCanvas;
+    $("#session-canvas-session").onchange = event => {
+      sessionCanvasUi.sessionId = event.target.value;
+      sessionCanvasUi.selectedNodeId = "";
+      sessionCanvasUi.connecting = false;
+      sessionCanvasUi.message = "";
+      renderSessionCanvas();
+    };
+    $("#session-canvas-dialog").addEventListener("close", () => {
+      sessionCanvasUi.connecting = false;
+      sessionCanvasUi.drag = null;
+      sessionCanvasUi.ignoreClick = false;
+    });
+    $("#session-canvas-add-session").onclick = addSessionCanvasSession;
+    $("#session-canvas-add-event").onclick = () => openSessionCanvasEvent();
+    $("#session-canvas-event-form").onsubmit = saveSessionCanvasEvent;
+    $("#session-canvas-event-dialog").addEventListener("close", () => { sessionCanvasUi.pendingNodeId = null; });
+    $("#session-canvas-add-page").onclick = addSessionCanvasPage;
+    $("#session-canvas-connect").onclick = toggleSessionCanvasConnection;
+    $("#session-canvas-edit-node").onclick = () => {
+      if (!session.master) return;
+      const node = getSessionCanvasData(sessionCanvasUi.sessionId).nodes.find(item => item.id === sessionCanvasUi.selectedNodeId);
+      if (node?.tipo === "acontecimento") openSessionCanvasEvent(node);
+    };
+    $("#session-canvas-open-page").onclick = () => {
+      if (!session.master) return;
+      const node = getSessionCanvasData(sessionCanvasUi.sessionId).nodes.find(item => item.id === sessionCanvasUi.selectedNodeId);
+      const page = node?.tipo === "pista" ? pages.find(item => item.id === node.pageId) : null;
+      if (!page) {
+        setSessionCanvasMessage("A pista associada a este cartão não existe mais.");
+        return;
+      }
+      $("#session-canvas-dialog").close();
+      openPage(page.id);
+    };
+    $("#session-canvas-delete-node").onclick = () => {
+      if (!session.master || !sessionCanvasUi.selectedNodeId) return;
+      const canvas = getSessionCanvasData(sessionCanvasUi.sessionId);
+      const node = canvas.nodes.find(item => item.id === sessionCanvasUi.selectedNodeId);
+      if (!node || !window.confirm(`Remover o cartão "${node.titulo || "sem título"}" e suas ramificações do canvas?`)) return;
+      canvas.nodes = canvas.nodes.filter(item => item.id !== node.id);
+      canvas.edges = canvas.edges.filter(edge => edge.from !== node.id && edge.to !== node.id);
+      sessionCanvasUi.selectedNodeId = "";
+      setSessionCanvasMessage("Cartão removido do canvas.");
+      renderSessionCanvas();
+    };
     $("#sync-open").onclick = () => {
       $("#sync-message").textContent = "";
       $("#cris-public-import").classList.toggle("hidden", !session.master);

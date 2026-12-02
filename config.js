@@ -34,6 +34,7 @@ window.CRIS_CONFIG = {
   },
   // Sessões agrupam pistas. Oculto:true esconde todas as páginas e pistas dessa sessão para jogadores.
   SESSOES: [],
+  SESSION_CANVAS: {},
   HANDOUTS: [],
   SESSION_STATE: { releasedHandouts: [] },
   AGENTES: [
